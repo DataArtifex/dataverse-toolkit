@@ -6,10 +6,15 @@ A smart, incremental harvester for Dataverse Croissant ML and standard metadata 
 Uses Typer for CLI interface and Rich for terminal visualizations.
 """
 
+import csv
 import hashlib
+import io
 import json
 import os
 import re
+import socket
+import ssl
+import sys
 import time
 import urllib.parse
 import warnings
@@ -228,7 +233,7 @@ def format_dataset_url(pid: str | None, host: str | None = None) -> str | None:
 
 
 DEFAULT_REQUEST_HEADERS: dict[str, str] = {
-    "User-Agent": f"dartfx-dataverse/{__version__} (Research Harvester; +https://github.com/DataArtifex/dataverse-toolkit)",
+    "User-Agent": f"Mozilla/5.0 (compatible; dartfx-dataverse/{__version__}; +https://github.com/DataArtifex/dataverse-toolkit)",
     "Accept": "application/json, text/plain, */*",
 }
 
@@ -345,6 +350,9 @@ def get_request_headers(
 ) -> dict[str, str]:
     """Return standard headers with browser User-Agent and resolved Dataverse API key."""
     headers = dict(DEFAULT_REQUEST_HEADERS)
+    custom_ua = os.environ.get("DATAVERSE_USER_AGENT") or os.environ.get("DARTFX_DATAVERSE_USER_AGENT")
+    if custom_ua:
+        headers["User-Agent"] = custom_ua.strip()
     resolved_token = resolve_server_token(host, repo_root=repo_root, explicit_token=api_token)
     if resolved_token:
         headers["X-Dataverse-key"] = resolved_token.strip()
@@ -1036,13 +1044,297 @@ def format_response_latency(
 
     # Online performance tiers
     if lat < 3.0:
-        return f"[bold green]⚡ {lat:.1f}s[/bold green]"
+        return f"[bold green]🟢⚡ {lat:.1f}s[/bold green]"
     elif lat <= 8.0:
         return f"[green]🟢 {lat:.1f}s[/green]"
     elif lat <= 15.0:
         return f"[yellow]🟡 {lat:.1f}s[/yellow]"
     else:
         return f"[bold red]🔴 {lat:.1f}s[/bold red]"
+
+
+def classify_server_availability(
+    status: str,
+    is_dataverse: bool = False,
+    error: str | None = None,
+    requires_token: bool = False,
+) -> str:
+    """Classify a server into tri-state availability: 'accessible', 'restricted', or 'offline'.
+
+    - 'accessible': Operational Dataverse catalog responding to queries or with cached catalog stats.
+    - 'restricted': Online but requires authentication (401/403) or token.
+    - 'offline': Unreachable, hard connection error, SSL failure, or non-Dataverse service.
+    """
+    clean_status = (status or "").lower()
+    clean_error = (error or "").lower()
+
+    # 1. Check for restricted / auth required
+    if requires_token or "auth" in clean_status or "401" in clean_status or "403" in clean_status:
+        return "restricted"
+    if "restricted" in clean_status or "forbidden" in clean_status:
+        return "restricted"
+    if clean_error and any(
+        x in clean_error for x in ["auth required", "401", "403", "forbidden", "token required", "restricted"]
+    ):
+        return "restricted"
+
+    # 2. Check for fully accessible operational Dataverse catalog
+    if is_dataverse and not clean_error:
+        return "accessible"
+
+    if is_dataverse and any(s in clean_status for s in ["online", "cached", "http (ssl failed)"]):
+        return "accessible"
+
+    # 3. Otherwise, server is offline, non-Dataverse, retired, or hard error
+    return "offline"
+
+
+def get_ca_bundle_for_host(host: str, cache_dir: Path | None = None) -> str | None:
+    """Return path to cached intermediate CA bundle for host if available.
+
+    Args:
+        host: Hostname or domain of the server.
+        cache_dir: Optional custom directory where CA bundles are cached.
+
+    Returns:
+        str | None: String path to the bundle file, or None if not cached.
+    """
+    clean_host = host.split(":")[0].strip()
+    target_cache = cache_dir or (Path.home() / ".cache" / "dartfx" / "dataverse" / "ca_bundles")
+    bundle_path = target_cache / f"{clean_host}.pem"
+    if bundle_path.exists() and bundle_path.stat().st_size > 0:
+        return str(bundle_path)
+    return None
+
+
+def resolve_aia_intermediate_ca(
+    host: str,
+    port: int = 443,
+    timeout: int = 5,
+    cache_dir: Path | None = None,
+) -> Path | None:
+    """Attempt Authority Information Access (AIA) intermediate CA certificate fetching.
+
+    When a server provides an incomplete TLS certificate chain (missing intermediate CA certificate),
+    standard TLS libraries fail with SSLCertVerificationError ('unable to get local issuer certificate').
+    This function connects to the server with verify_mode=CERT_NONE to inspect the leaf certificate's
+    DER payload, extracts the Authority Information Access (AIA) CA Issuers URI, downloads the missing
+    intermediate certificate(s), and returns the path to a combined PEM CA bundle (certifi + intermediate).
+
+    Returns:
+        Path | None: Path to the combined CA bundle file if successfully created, or None if unavailable.
+    """
+    clean_host = host.split(":")[0].strip()
+    target_cache = cache_dir or (Path.home() / ".cache" / "dartfx" / "dataverse" / "ca_bundles")
+    bundle_path = target_cache / f"{clean_host}.pem"
+
+    if bundle_path.exists() and bundle_path.stat().st_size > 0:
+        return bundle_path
+
+    try:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+
+        with socket.create_connection((clean_host, port), timeout=timeout) as sock:
+            with ctx.wrap_socket(sock, server_hostname=clean_host) as ssock:
+                der_cert = ssock.getpeercert(binary_form=True)
+
+        if not der_cert:
+            return None
+
+        # Extract AIA CA Issuers HTTP URLs (ending in .crt or .cer) from DER
+        matches = re.findall(rb"https?://[^\x00-\x20\x7f-\xff]+\.(?:crt|cer)", der_cert)
+        if not matches:
+            return None
+
+        import certifi
+
+        with open(certifi.where(), encoding="utf-8") as f:
+            augmented_bundle = f.read()
+
+        urls_to_fetch = [m.decode("ascii", errors="ignore") for m in matches]
+        seen_urls = set(urls_to_fetch)
+        fetched_pems: list[str] = []
+
+        while urls_to_fetch:
+            url = urls_to_fetch.pop(0)
+            try:
+                r = requests.get(url, timeout=timeout)
+                if r.status_code == 200 and r.content:
+                    content = r.content
+                    if b"-----BEGIN CERTIFICATE-----" in content:
+                        pem_cert = content.decode("utf-8", errors="ignore")
+                    else:
+                        pem_cert = ssl.DER_cert_to_PEM_cert(content)
+                    fetched_pems.append(pem_cert)
+
+                    # Look for parent intermediate AIA URLs within the intermediate DER
+                    parent_matches = re.findall(rb"https?://[^\x00-\x20\x7f-\xff]+\.(?:crt|cer)", content)
+                    for pm in parent_matches:
+                        purl = pm.decode("ascii", errors="ignore")
+                        if purl not in seen_urls:
+                            seen_urls.add(purl)
+                            urls_to_fetch.append(purl)
+            except Exception:
+                continue
+
+        if not fetched_pems:
+            return None
+
+        augmented_bundle = f"{augmented_bundle}\n" + "\n".join(fetched_pems)
+        target_cache.mkdir(parents=True, exist_ok=True)
+        bundle_path.write_text(augmented_bundle, encoding="utf-8")
+        return bundle_path
+
+    except Exception:
+        return None
+
+
+def _probe_dataverse_url(
+    base_url: str,
+    _clean_host: str,
+    headers: dict[str, str],
+    timeout: int,
+    encoded_query: str,
+    verify: str | bool | None = None,
+) -> dict[str, Any]:
+    """Probe a Dataverse endpoint for dataset count, version, and server responsiveness."""
+    extra_kwargs: dict[str, Any] = {"verify": verify} if verify is not None else {}
+    stats: dict[str, Any] = {
+        "datasets": 0,
+        "files": 0,
+        "tabular_files": 0,
+        "is_dataverse": False,
+        "requires_token": False,
+        "error": None,
+        "version": None,
+        "is_ssl_error": False,
+        "raw_ssl_error": None,
+    }
+
+    try:
+        r_ds = requests.get(
+            f"{base_url}/api/search?q={encoded_query}&type=dataset&per_page=1",
+            headers=headers,
+            timeout=timeout,
+            **extra_kwargs,
+        )
+        if r_ds.status_code == 200:
+            try:
+                data = r_ds.json()
+                if isinstance(data, dict) and data.get("status") == "OK" and "data" in data:
+                    stats["is_dataverse"] = True
+                    stats["datasets"] = data.get("data", {}).get("total_count", 0)
+                    try:
+                        r_ver = requests.get(
+                            f"{base_url}/api/info/version",
+                            headers=headers,
+                            timeout=min(timeout, 5),
+                            **extra_kwargs,
+                        )
+                        if r_ver.status_code == 200:
+                            vdata = r_ver.json()
+                            if isinstance(vdata, dict) and vdata.get("status") == "OK":
+                                stats["version"] = vdata.get("data", {}).get("version")
+                    except Exception:
+                        pass
+                else:
+                    stats["error"] = "Not a Dataverse server (invalid API response)"
+                    return stats
+            except Exception:
+                text_low = r_ds.text.lower()
+                if (
+                    "security check" in text_low
+                    or "not a bot" in text_low
+                    or "cloudflare" in text_low
+                    or "challenge" in text_low
+                ):
+                    stats["error"] = "WAF / Bot Protection Interstitial"
+                else:
+                    stats["error"] = "Not a Dataverse server (HTML response)"
+                return stats
+        elif r_ds.status_code == 401:
+            try:
+                r_ver = requests.get(
+                    f"{base_url}/api/info/version",
+                    headers=headers,
+                    timeout=timeout,
+                    **extra_kwargs,
+                )
+                if r_ver.status_code == 200 and r_ver.json().get("status") == "OK":
+                    stats["is_dataverse"] = True
+                    stats["requires_token"] = True
+                    ver = r_ver.json().get("data", {}).get("version", "")
+                    stats["version"] = ver
+                    stats["error"] = "Requires Token (pass -k/--api-token)"
+                    return stats
+            except Exception:
+                pass
+            stats["error"] = "HTTP 401 (Authentication Required)"
+            return stats
+        elif r_ds.status_code == 403:
+            try:
+                r_ver = requests.get(
+                    f"{base_url}/api/info/version",
+                    headers=headers,
+                    timeout=timeout,
+                    **extra_kwargs,
+                )
+                if r_ver.status_code == 200 and r_ver.json().get("status") == "OK":
+                    stats["is_dataverse"] = True
+                    stats["requires_token"] = True
+                    ver = r_ver.json().get("data", {}).get("version", "")
+                    stats["version"] = ver
+                    stats["error"] = "Requires Token (pass -k/--api-token)"
+                    return stats
+            except Exception:
+                pass
+            if "just a moment" in r_ds.text.lower() or "cloudflare" in r_ds.text.lower():
+                stats["error"] = "Cloudflare WAF / Bot Protection"
+            else:
+                stats["error"] = "HTTP 403 (Access Denied / WAF)"
+            return stats
+        elif r_ds.status_code == 202:
+            stats["error"] = "AWS ELB / WAF (HTTP 202)"
+            return stats
+        elif r_ds.status_code in (404, 502, 503):
+            stats["error"] = f"HTTP {r_ds.status_code} (Inactive / Not Found)"
+            return stats
+        else:
+            stats["error"] = f"HTTP {r_ds.status_code}"
+            return stats
+    except requests.exceptions.SSLError as e:
+        stats["is_ssl_error"] = True
+        stats["raw_ssl_error"] = str(e)
+        err_str = str(e).lower()
+        if (
+            "unable to get local issuer certificate" in err_str
+            or "unable to verify the first certificate" in err_str
+            or "missing intermediate" in err_str
+            or "incomplete chain" in err_str
+        ):
+            stats["error"] = "SSL: Missing Intermediate CA / Incomplete Chain"
+        elif "expired" in err_str:
+            stats["error"] = "SSL: Certificate Expired"
+        elif "hostname" in err_str and ("mismatch" in err_str or "doesn't match" in err_str):
+            stats["error"] = "SSL: Hostname Mismatch"
+        elif "self-signed" in err_str or "self signed" in err_str:
+            stats["error"] = "SSL: Self-Signed Certificate"
+        else:
+            stats["error"] = "SSL / TLS Certificate Error"
+        return stats
+    except requests.exceptions.ConnectionError:
+        stats["error"] = "Unreachable (DNS / Connection Failure)"
+        return stats
+    except requests.exceptions.Timeout:
+        stats["error"] = f"Timeout ({timeout}s)"
+        return stats
+    except Exception as e:
+        stats["error"] = str(e)
+        return stats
+
+    return stats
 
 
 def fetch_server_stats(
@@ -1053,13 +1345,19 @@ def fetch_server_stats(
     repo_root: Path | None = None,
     refresh_cache: bool = False,
     cache_ttl_hours: float = 24.0,
-) -> dict[str, int | bool | str | None]:
+) -> dict[str, int | bool | str | float | None]:
     """Retrieve counts of datasets, total files, and tabular data files from a Dataverse server."""
     clean_host = host.replace("https://", "").replace("http://", "").strip("/")
-    base_url = f"https://{host}" if not host.startswith("http") else host
+    if "/" in clean_host:
+        clean_host = clean_host.split("/", 1)[0]
+
+    is_explicit_http = host.startswith("http://")
+    primary_scheme = "http" if is_explicit_http else "https"
+    base_url = f"http://{clean_host}" if is_explicit_http else f"https://{clean_host}"
+
     solr_query = query if query else "*"
     encoded_query = urllib.parse.quote(solr_query)
-    headers = get_request_headers(host=host, api_token=api_token, repo_root=repo_root)
+    headers = get_request_headers(host=clean_host, api_token=api_token, repo_root=repo_root)
 
     target_repo = repo_root
     if not target_repo:
@@ -1082,25 +1380,26 @@ def fetch_server_stats(
                     age_hours = (datetime.now(UTC) - dt).total_seconds() / 3600.0
                     if age_hours < cache_ttl_hours:
                         cdata["cached"] = True
+                        cdata["availability"] = classify_server_availability(
+                            status="cached" if cdata.get("is_dataverse") else "offline",
+                            is_dataverse=bool(cdata.get("is_dataverse")),
+                            error=cdata.get("error"),
+                            requires_token=bool(cdata.get("requires_token")),
+                        )
                         return cdata
         except Exception:
             pass
-
-    stats: dict[str, int | bool | str | float | None] = {
-        "datasets": 0,
-        "files": 0,
-        "tabular_files": 0,
-        "is_dataverse": False,
-        "requires_token": False,
-        "error": None,
-        "version": None,
-        "latency_seconds": None,
-    }
 
     t0 = time.time()
 
     def _save_and_return(result_stats: dict[str, Any]) -> dict[str, Any]:
         result_stats["latency_seconds"] = round(time.time() - t0, 2)
+        result_stats["availability"] = classify_server_availability(
+            status=result_stats.get("status") or ("online" if result_stats.get("is_dataverse") else "offline"),
+            is_dataverse=bool(result_stats.get("is_dataverse")),
+            error=result_stats.get("error"),
+            requires_token=bool(result_stats.get("requires_token")),
+        )
         if cache_file:
             try:
                 cache_file.parent.mkdir(parents=True, exist_ok=True)
@@ -1114,114 +1413,68 @@ def fetch_server_stats(
                 pass
         return result_stats
 
-    try:
-        r_ds = requests.get(
-            f"{base_url}/api/search?q={encoded_query}&type=dataset&per_page=1",
-            headers=headers,
-            timeout=timeout,
-        )
-        if r_ds.status_code == 200:
-            try:
-                data = r_ds.json()
-                if isinstance(data, dict) and data.get("status") == "OK" and "data" in data:
-                    stats["is_dataverse"] = True
-                    stats["datasets"] = data.get("data", {}).get("total_count", 0)
-                    try:
-                        r_ver = requests.get(f"{base_url}/api/info/version", headers=headers, timeout=min(timeout, 5))
-                        if r_ver.status_code == 200:
-                            vdata = r_ver.json()
-                            if isinstance(vdata, dict) and vdata.get("status") == "OK":
-                                stats["version"] = vdata.get("data", {}).get("version")
-                    except Exception:
-                        pass
-                else:
-                    stats["error"] = "Not a Dataverse server (invalid API response)"
-                    return _save_and_return(stats)
-            except Exception:
-                text_low = r_ds.text.lower()
-                if (
-                    "security check" in text_low
-                    or "not a bot" in text_low
-                    or "cloudflare" in text_low
-                    or "challenge" in text_low
-                ):
-                    stats["error"] = "WAF / Bot Protection Interstitial"
-                else:
-                    stats["error"] = "Not a Dataverse server (HTML response)"
-                return _save_and_return(stats)
-        elif r_ds.status_code == 401:
-            # Check /api/info/version to verify if active Dataverse node with token requirement
-            try:
-                r_ver = requests.get(f"{base_url}/api/info/version", headers=headers, timeout=timeout)
-                if r_ver.status_code == 200 and r_ver.json().get("status") == "OK":
-                    stats["is_dataverse"] = True
-                    stats["requires_token"] = True
-                    ver = r_ver.json().get("data", {}).get("version", "")
-                    stats["version"] = ver
-                    stats["error"] = "Requires Token (pass -k/--api-token)"
-                    return _save_and_return(stats)
-            except Exception:
-                pass
-            stats["error"] = "HTTP 401 (Authentication Required)"
-            return _save_and_return(stats)
-        elif r_ds.status_code == 403:
-            # Check if Dataverse version responds or Cloudflare WAF
-            try:
-                r_ver = requests.get(f"{base_url}/api/info/version", headers=headers, timeout=timeout)
-                if r_ver.status_code == 200 and r_ver.json().get("status") == "OK":
-                    stats["is_dataverse"] = True
-                    stats["requires_token"] = True
-                    ver = r_ver.json().get("data", {}).get("version", "")
-                    stats["version"] = ver
-                    stats["error"] = "Requires Token (pass -k/--api-token)"
-                    return _save_and_return(stats)
-            except Exception:
-                pass
-            if "just a moment" in r_ds.text.lower() or "cloudflare" in r_ds.text.lower():
-                stats["error"] = "Cloudflare WAF / Bot Protection"
-            else:
-                stats["error"] = "HTTP 403 (Access Denied / WAF)"
-            return _save_and_return(stats)
-        elif r_ds.status_code == 202:
-            stats["error"] = "AWS ELB / WAF (HTTP 202)"
-            return _save_and_return(stats)
-        elif r_ds.status_code in (404, 502, 503):
-            stats["error"] = f"HTTP {r_ds.status_code} (Inactive / Not Found)"
-            return _save_and_return(stats)
-        else:
-            stats["error"] = f"HTTP {r_ds.status_code}"
-            return _save_and_return(stats)
-    except requests.exceptions.SSLError as e:
-        err_str = str(e).lower()
+    cached_bundle = get_ca_bundle_for_host(clean_host) if primary_scheme == "https" else None
+    stats = _probe_dataverse_url(base_url, clean_host, headers, timeout, encoded_query, verify=cached_bundle)
+
+    if cached_bundle and stats.get("is_dataverse"):
+        stats["aia_repaired"] = True
+        stats["ca_bundle"] = cached_bundle
+
+    # If primary was HTTPS and SSL failed, attempt AIA intermediate CA chasing
+    if primary_scheme == "https" and stats.get("is_ssl_error"):
+        err_str = str(stats.get("raw_ssl_error") or stats.get("error") or "").lower()
         if (
             "unable to get local issuer certificate" in err_str
-            or "unable to verify the first certificate" in err_str
-            or "missing intermediate" in err_str
             or "incomplete chain" in err_str
+            or "missing intermediate" in err_str
         ):
-            stats["error"] = "SSL: Missing Intermediate CA / Incomplete Chain"
-        elif "expired" in err_str:
-            stats["error"] = "SSL: Certificate Expired"
-        elif "hostname" in err_str and ("mismatch" in err_str or "doesn't match" in err_str):
-            stats["error"] = "SSL: Hostname Mismatch"
-        elif "self-signed" in err_str or "self signed" in err_str:
-            stats["error"] = "SSL: Self-Signed Certificate"
-        else:
-            stats["error"] = "SSL / TLS Certificate Error"
+            try:
+                aia_bundle = resolve_aia_intermediate_ca(clean_host, port=443, timeout=min(5, timeout))
+                if aia_bundle:
+                    aia_stats = _probe_dataverse_url(
+                        base_url,
+                        clean_host,
+                        headers,
+                        timeout=timeout,
+                        encoded_query=encoded_query,
+                        verify=str(aia_bundle),
+                    )
+                    if aia_stats.get("is_dataverse"):
+                        stats = aia_stats
+                        stats["aia_repaired"] = True
+                        stats["ca_bundle"] = str(aia_bundle)
+                        stats["is_ssl_error"] = False
+                        stats["raw_ssl_error"] = None
+                        stats["error"] = None
+            except Exception:
+                pass
+
+    # If primary was HTTPS and still failed with SSL error (and not repaired by AIA), check HTTP fallback
+    if primary_scheme == "https" and not stats.get("is_dataverse") and stats.get("is_ssl_error"):
+        try:
+            http_url = f"http://{clean_host}"
+            http_stats = _probe_dataverse_url(
+                http_url, clean_host, headers, timeout=timeout, encoded_query=encoded_query
+            )
+            if http_stats.get("is_dataverse"):
+                stats = http_stats
+                stats["http_fallback"] = True
+                stats["is_ssl_error"] = False
+                stats["raw_ssl_error"] = None
+                stats["error"] = None
+                base_url = http_url
+        except Exception:
+            pass
+
+    if not stats.get("is_dataverse"):
         return _save_and_return(stats)
-    except requests.exceptions.ConnectionError:
-        stats["error"] = "Unreachable (DNS / Connection Failure)"
-        return _save_and_return(stats)
-    except requests.exceptions.Timeout:
-        stats["error"] = f"Timeout ({timeout}s)"
-        return _save_and_return(stats)
-    except Exception as e:
-        stats["error"] = str(e)
-        return _save_and_return(stats)
+
+    active_verify = stats.get("ca_bundle") or cached_bundle
+    file_kwargs: dict[str, Any] = {"verify": active_verify} if active_verify is not None else {}
 
     def _fetch_file_count(url: str) -> int:
         try:
-            r = requests.get(url, headers=headers, timeout=timeout)
+            r = requests.get(url, headers=headers, timeout=timeout, **file_kwargs)
             if r.status_code == 200:
                 data = r.json()
                 if isinstance(data, dict) and "data" in data:
@@ -2153,14 +2406,302 @@ def display_server_stats(
     cache_ttl_hours: float = 24.0,
     timeout: int = 10,
     repo_root: Path | None = None,
-) -> None:
-    """Display dataset, total file, and tabular data file counts for matching Dataverse servers."""
-    fetch_target = None if server.upper() == "ALL" else server
-    installations = get_global_installations(target_server=fetch_target, country_filter=country)
-    if not installations:
-        console.print("[bold red]No matching Dataverse servers found.[/bold red]")
-        raise typer.Exit(code=1)
+    workers: int = 8,
+    installations: list[dict[str, str]] | None = None,
+    console: Console | None = None,
+    sort_by: str = "name",
+    descending: bool | None = None,
+    format: str = "table",
+    output: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Display live dataset, total file, and tabular data file counts for Dataverse servers."""
+    target_console = console or Console()
+    clean_fmt = (format or "table").strip().lower()
 
+    out_path: Path | None = None
+    if output:
+        out_str = str(output).strip()
+        if out_str.lower() in ("auto", "__auto__", "-"):
+            ext_map = {
+                "json": "json",
+                "markdown": "md",
+                "md": "md",
+                "csv": "csv",
+                "table": "txt",
+            }
+            ext = ext_map.get(clean_fmt, "txt")
+            out_path = Path(f"dartfx-dataverse.stats.{ext}")
+        else:
+            out_path = Path(out_str)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if installations is None:
+        fetch_target = None if server.upper() == "ALL" else server
+        installations = get_global_installations(target_server=fetch_target, country_filter=country)
+
+    if not installations:
+        if out_path:
+            if clean_fmt == "json":
+                out_path.write_text("[]\n", encoding="utf-8")
+            elif clean_fmt in ("markdown", "md"):
+                out_path.write_text("No Dataverse servers found.\n", encoding="utf-8")
+            elif clean_fmt == "csv":
+                out_path.write_text("", encoding="utf-8")
+            else:
+                out_path.write_text(f"No Dataverse servers found matching filter '{server}'.\n", encoding="utf-8")
+            target_console.print(f"[bold green]✓ Statistics saved to:[/] {out_path}")
+        else:
+            if clean_fmt == "json":
+                target_console.print("[]")
+            elif clean_fmt in ("markdown", "md"):
+                target_console.print("No Dataverse servers found.")
+            elif clean_fmt == "table":
+                target_console.print(f"[bold red]No Dataverse servers found matching filter '{server}'.[/bold red]")
+        return []
+
+    suggestions_to_show = []
+    raw_installations = fetch_raw_installations()
+    fetch_target = None if server.upper() == "ALL" else server
+
+    if api_token and fetch_target:
+        for inst in installations:
+            save_server_token(inst.get("hostname", ""), api_token, None)
+
+    def _query_stat(inst_item: dict[str, str]) -> tuple[dict[str, str], dict[str, Any]]:
+        h = inst_item.get("hostname", "")
+        res = fetch_server_stats(
+            h,
+            query=query,
+            api_token=api_token,
+            timeout=timeout,
+            repo_root=repo_root,
+            refresh_cache=refresh_cache,
+            cache_ttl_hours=float(cache_ttl_hours),
+        )
+        return inst_item, res
+
+    stat_results: list[tuple[dict[str, str], dict[str, Any]]] = []
+
+    stderr_console = Console(stderr=True)
+    progress = Progress(
+        SpinnerColumn(),
+        TextColumn("[bold green]{task.description}"),
+        BarColumn(),
+        TaskProgressColumn(),
+        MofNCompleteColumn(),
+        TimeRemainingColumn(),
+        TextColumn("[dim]{task.fields[server]}[/dim]"),
+        console=stderr_console,
+        transient=True,
+    )
+
+    max_workers = max(1, min(workers, len(installations)))
+    executor = ThreadPoolExecutor(max_workers=max_workers)
+    try:
+        with progress:
+            task_id = progress.add_task("Querying Dataverse servers...", total=len(installations), server="")
+            futures = [executor.submit(_query_stat, inst) for inst in installations]
+            for future in as_completed(futures):
+                inst, stat = future.result()
+                stat_results.append((inst, stat))
+                progress.update(task_id, advance=1, server=inst.get("hostname", ""))
+    except (KeyboardInterrupt, SystemExit):
+        executor.shutdown(wait=False, cancel_futures=True)
+        target_console.print("\n[yellow]Querying cancelled by user (Ctrl-C).[/yellow]")
+        return []
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+    clean_sort = (sort_by or "name").strip().lower()
+    if descending is not None:
+        reverse_sort = descending
+    elif clean_sort in ("datasets", "dataset", "count", "files", "file", "tabular", "tabular_files"):
+        reverse_sort = True
+    else:
+        reverse_sort = False
+
+    def _sort_key(item: tuple[dict[str, str], dict[str, Any]]) -> Any:
+        inst, stat = item
+        if clean_sort in ("name", "server"):
+            return (inst.get("name") or inst.get("hostname") or "").lower()
+        elif clean_sort in ("country", "cc"):
+            return (inst.get("country_code") or "ZZ").lower()
+        elif clean_sort in ("datasets", "dataset", "count"):
+            try:
+                return int(stat.get("datasets") or 0)
+            except (ValueError, TypeError):
+                return 0
+        elif clean_sort in ("files", "file"):
+            try:
+                return int(stat.get("files") or 0)
+            except (ValueError, TypeError):
+                return 0
+        elif clean_sort in ("tabular", "tabular_files"):
+            try:
+                return int(stat.get("tabular_files") or 0)
+            except (ValueError, TypeError):
+                return 0
+        elif clean_sort in ("latency", "lat", "time"):
+            lat = stat.get("latency_seconds")
+            return float(lat) if lat is not None else 9999.0
+        elif clean_sort in ("status", "state"):
+            return str(stat.get("error") or "online").lower()
+        return (inst.get("name") or inst.get("hostname") or "").lower()
+
+    stat_results.sort(key=_sort_key, reverse=reverse_sort)
+
+    records: list[dict[str, Any]] = []
+    for inst, stat in stat_results:
+        host = inst.get("hostname", "")
+        is_dv = bool(stat.get("is_dataverse"))
+        err = stat.get("error")
+        req_tok = bool(stat.get("requires_token"))
+        url = f"https://{host}" if not host.startswith("http") else host
+
+        if not is_dv:
+            plain_status = str(err) if err else "Not a Dataverse server"
+        elif stat.get("aia_repaired"):
+            plain_status = "Online (AIA Fixed)"
+        elif stat.get("http_fallback"):
+            plain_status = "HTTP (SSL Failed)"
+        elif req_tok:
+            plain_status = "Auth Required"
+        elif stat.get("cached"):
+            plain_status = "Online (Cached)"
+        else:
+            plain_status = "Online"
+
+        ver_val = format_version(stat.get("version")) if is_dv and stat.get("version") else "-"
+        country_val = inst.get("country", "") or "Global"
+        cc_val = inst.get("country_code", "-") or "-"
+
+        ds_val = int(stat.get("datasets") or 0) if is_dv else None
+        files_val = int(stat.get("files") or 0) if is_dv else None
+        tab_val = int(stat.get("tabular_files") or 0) if is_dv else None
+        pct_val = (
+            f"{(tab_val / files_val * 100):.1f}%"
+            if (files_val is not None and tab_val is not None and files_val > 0)
+            else "0.0%"
+        )
+
+        availability = classify_server_availability(
+            status=plain_status,
+            is_dataverse=is_dv,
+            error=err,
+            requires_token=req_tok,
+        )
+
+        record: dict[str, Any] = {
+            "platform": "dataverse",
+            "name": inst.get("name") or host,
+            "url": url,
+            "hostname": host,
+            "country": country_val,
+            "country_code": cc_val,
+            "version": ver_val if ver_val != "-" else None,
+            "datasets": ds_val,
+            "files": files_val,
+            "tabular_files": tab_val,
+            "tabular_percent": pct_val if is_dv else None,
+            "latency_seconds": stat.get("latency_seconds"),
+            "status": plain_status,
+            "availability": availability,
+            "is_dataverse": is_dv,
+            "cached": bool(stat.get("cached")),
+            "aia_repaired": bool(stat.get("aia_repaired")),
+            "error": err,
+        }
+        records.append(record)
+
+    if clean_fmt == "json":
+        if out_path:
+            out_path.write_text(json.dumps(records, indent=2, default=str) + "\n", encoding="utf-8")
+            target_console.print(f"[bold green]✓ Statistics saved to:[/] {out_path}")
+        else:
+            target_console.print_json(json.dumps(records, default=str))
+        return records
+
+    if clean_fmt in ("markdown", "md"):
+        md_lines: list[str] = [
+            "| Hostname | Country | Version | Datasets | Files | Tabular | Tab % | Latency | Status |",
+            "|:---|:---:|:---:|---:|---:|---:|---:|:---:|:---|",
+        ]
+        for r, (_inst, stat) in zip(records, stat_results, strict=False):
+            host_disp = r["hostname"]
+            link_url = r["url"]
+            host_cell = f"[{host_disp}]({link_url})" if link_url else host_disp
+            country_cell = r["country"] or "-"
+            ver_cell = r["version"] or "-"
+            ds_cell = f"{r['datasets']:,}" if r["datasets"] is not None else "-"
+            files_cell = f"{r['files']:,}" if r["files"] is not None else "-"
+            tab_cell = f"{r['tabular_files']:,}" if r["tabular_files"] is not None else "-"
+            pct_cell = r["tabular_percent"] or "-"
+            lat_badge = format_response_latency(
+                r["latency_seconds"],
+                is_online=r["is_dataverse"],
+                requires_token=bool(stat.get("requires_token")),
+                is_error=bool(stat.get("error")),
+            )
+            lat_cell = Text.from_markup(lat_badge).plain
+            status_cell = r["status"]
+            md_row = (
+                f"| {host_cell} | {country_cell} | {ver_cell} | {ds_cell} | {files_cell} "
+                f"| {tab_cell} | {pct_cell} | {lat_cell} | {status_cell} |"
+            )
+            md_lines.append(md_row)
+
+        if len(records) > 1:
+            accessible_count = sum(1 for r in records if r.get("availability") == "accessible")
+            restricted_count = sum(1 for r in records if r.get("availability") == "restricted")
+            offline_count = sum(1 for r in records if r.get("availability") == "offline")
+            total_datasets = sum(
+                int(r.get("datasets") or 0) for r in records if r.get("is_dataverse") and r.get("datasets")
+            )
+            md_lines.append("")
+            md_lines.append(
+                f"_Summary: {accessible_count} accessible • {restricted_count} restricted • "
+                f"{offline_count} offline/inactive ({len(records)} servers) • "
+                f"{total_datasets:,} total datasets indexed._"
+            )
+
+        if out_path:
+            out_path.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+            target_console.print(f"[bold green]✓ Statistics saved to:[/] {out_path}")
+        else:
+            print("\n".join(md_lines))
+        return records
+
+    if clean_fmt == "csv":
+        fieldnames = [
+            "hostname",
+            "name",
+            "url",
+            "country",
+            "country_code",
+            "version",
+            "datasets",
+            "files",
+            "tabular_files",
+            "tabular_percent",
+            "latency_seconds",
+            "status",
+            "availability",
+        ]
+        if out_path:
+            with open(out_path, "w", encoding="utf-8", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
+                writer.writeheader()
+                for r in records:
+                    writer.writerow(r)
+            target_console.print(f"[bold green]✓ Statistics saved to:[/] {out_path}")
+        else:
+            writer = csv.DictWriter(sys.stdout, fieldnames=fieldnames, extrasaction="ignore")
+            writer.writeheader()
+            for r in records:
+                writer.writerow(r)
+        return records
+
+    # Default: Rich Table
     table = Table(
         title=f"Dataverse Server Statistics ({len(installations)} server(s))",
         header_style="bold magenta",
@@ -2176,122 +2717,112 @@ def display_server_stats(
     table.add_column("Response", justify="left", no_wrap=True)
     table.add_column("Status / Note", style="italic")
 
-    suggestions_to_show = []
-    raw_installations = fetch_raw_installations()
+    if len(records) > 1:
+        accessible_count = sum(1 for r in records if r.get("availability") == "accessible")
+        restricted_count = sum(1 for r in records if r.get("availability") == "restricted")
+        offline_count = sum(1 for r in records if r.get("availability") == "offline")
+        total_datasets = sum(
+            int(r.get("datasets") or 0) for r in records if r.get("is_dataverse") and r.get("datasets")
+        )
+        table.caption = (
+            f"[bold]Total:[/] [green]{accessible_count}[/green] accessible"
+            f" • [yellow]{restricted_count}[/yellow] restricted"
+            f" • [red]{offline_count}[/red] offline/inactive"
+            f" ({len(records)} servers)"
+            f" • [cyan]{total_datasets:,}[/cyan] datasets indexed"
+        )
 
-    with Progress(
-        SpinnerColumn(),
-        TextColumn("[progress.description]{task.description}"),
-        BarColumn(),
-        MofNCompleteColumn(),
-        console=console,
-    ) as progress:
-        task = progress.add_task("[bold cyan]Fetching repository statistics...", total=len(installations))
+    for _r, (inst, counts) in zip(records, stat_results, strict=False):
+        host = inst.get("hostname", "")
+        is_dv = counts.get("is_dataverse", False)
+        err = counts.get("error")
 
-        if api_token and fetch_target:
-            for inst in installations:
-                save_server_token(inst.get("hostname", ""), api_token, None)
+        url = f"https://{host}" if not host.startswith("http") else host
+        clickable_host = f"[link={url}]{host}[/link]"
 
-        def fetch_single(inst_item):
-            h = inst_item.get("hostname", "")
-            res = fetch_server_stats(
-                h,
-                query=query,
-                api_token=api_token,
-                timeout=timeout,
-                repo_root=repo_root,
-                refresh_cache=refresh_cache,
-                cache_ttl_hours=float(cache_ttl_hours),
+        ver_val = format_version(counts.get("version"))
+        country_val = inst.get("country", "") or "Global"
+
+        if counts.get("requires_token") and not counts.get("datasets"):
+            resp_val = format_response_latency(counts.get("latency_seconds"), requires_token=True)
+            table.add_row(
+                clickable_host,
+                country_val,
+                ver_val,
+                "-",
+                "-",
+                "-",
+                "-",
+                resp_val,
+                "[bold yellow]Requires Token (-k)[/bold yellow]",
             )
-            return inst_item, res
+        elif not is_dv:
+            err_msg = str(err) if err else "Not a Dataverse server"
+            resp_val = format_response_latency(counts.get("latency_seconds"), is_error=True)
+            table.add_row(
+                clickable_host,
+                country_val,
+                ver_val,
+                "-",
+                "-",
+                "-",
+                "-",
+                resp_val,
+                f"[bold red]{err_msg}[/bold red]",
+            )
+            if fetch_target:
+                suggs = find_registry_suggestions(fetch_target, raw_installations)
+                for s in suggs:
+                    if s["hostname"].lower() != host.lower() and s not in suggestions_to_show:
+                        suggestions_to_show.append(s)
+        else:
+            ds_count = int(counts["datasets"] or 0)
+            files_count = int(counts["files"] or 0)
+            tab_count = int(counts["tabular_files"] or 0)
+            pct_str = f"{(tab_count / files_count * 100):.1f}%" if files_count > 0 else "0.0%"
+            resp_val = format_response_latency(counts.get("latency_seconds"), is_online=True)
 
-        max_workers = min(32, len(installations)) if len(installations) > 1 else 1
-        results_dict = {}
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            future_to_inst = {executor.submit(fetch_single, inst): inst for inst in installations}
-            for future in as_completed(future_to_inst):
-                inst_item, counts = future.result()
-                results_dict[inst_item["hostname"]] = (inst_item, counts)
-                progress.advance(task)
+            status_text = "[bold green]Online[/bold green]"
+            if counts.get("aia_repaired"):
+                status_text = "[cyan]Online (AIA Fixed)[/cyan]"
+            elif counts.get("http_fallback"):
+                status_text = "[yellow]HTTP (SSL Failed)[/yellow]"
+            elif counts.get("cached"):
+                status_text += " [dim](cached)[/dim]"
 
-        for inst in installations:
-            inst_item, counts = results_dict.get(inst["hostname"], (inst, {}))
-            host = inst_item.get("hostname", "")
-            is_dv = counts.get("is_dataverse", False)
-            err = counts.get("error")
+            table.add_row(
+                clickable_host,
+                country_val,
+                ver_val,
+                f"{ds_count:,}",
+                f"{files_count:,}",
+                f"{tab_count:,}",
+                pct_str,
+                resp_val,
+                status_text,
+            )
 
-            url = f"https://{host}" if not host.startswith("http") else host
-            clickable_host = f"[link={url}]{host}[/link]"
+    if out_path:
+        buf = io.StringIO()
+        file_console = Console(file=buf, color_system=None, width=120)
+        file_console.print(table)
+        plain_text = buf.getvalue()
+        out_path.write_text(plain_text, encoding="utf-8")
+        target_console.print(f"[bold green]✓ Statistics saved to:[/] {out_path}")
+    else:
+        target_console.print()
+        target_console.print(table)
 
-            ver_val = format_version(counts.get("version"))
-            country_val = inst.get("country", "") or "Global"
-
-            if counts.get("requires_token") and not counts.get("datasets"):
-                resp_val = format_response_latency(counts.get("latency_seconds"), requires_token=True)
-                table.add_row(
-                    clickable_host,
-                    country_val,
-                    ver_val,
-                    "-",
-                    "-",
-                    "-",
-                    "-",
-                    resp_val,
-                    "[bold yellow]Requires Token (-k)[/bold yellow]",
-                )
-            elif not is_dv:
-                err_msg = str(err) if err else "Not a Dataverse server"
-                resp_val = format_response_latency(counts.get("latency_seconds"), is_error=True)
-                table.add_row(
-                    clickable_host,
-                    country_val,
-                    ver_val,
-                    "-",
-                    "-",
-                    "-",
-                    "-",
-                    resp_val,
-                    f"[bold red]{err_msg}[/bold red]",
-                )
-                if fetch_target:
-                    suggs = find_registry_suggestions(fetch_target, raw_installations)
-                    for s in suggs:
-                        if s["hostname"].lower() != host.lower() and s not in suggestions_to_show:
-                            suggestions_to_show.append(s)
-            else:
-                ds_count = int(counts["datasets"] or 0)
-                files_count = int(counts["files"] or 0)
-                tab_count = int(counts["tabular_files"] or 0)
-                pct_str = f"{(tab_count / files_count * 100):.1f}%" if files_count > 0 else "0.0%"
-                resp_val = format_response_latency(counts.get("latency_seconds"), is_online=True)
-
-                status_text = "[bold green]Online[/bold green]"
-                if counts.get("cached"):
-                    status_text += " [dim](cached)[/dim]"
-
-                table.add_row(
-                    clickable_host,
-                    country_val,
-                    ver_val,
-                    f"{ds_count:,}",
-                    f"{files_count:,}",
-                    f"{tab_count:,}",
-                    pct_str,
-                    resp_val,
-                    status_text,
-                )
-
-    console.print()
-    console.print(table)
-
-    if suggestions_to_show:
-        console.print()
-        console.print(
+    if suggestions_to_show and not out_path:
+        target_console.print()
+        target_console.print(
             "[bold yellow]Did you mean one of these known Dataverse installations from the registry?[/bold yellow]"
         )
         for s in suggestions_to_show:
-            console.print(f"  • [bold cyan]{s['hostname']}[/bold cyan] ({s['name']} - {s['country']})")
-        console.print()
+            target_console.print(f"  • [bold cyan]{s['hostname']}[/bold cyan] ({s['name']} - {s['country']})")
+        target_console.print()
+
+    return records
 
 
 @app.command()
@@ -2435,10 +2966,26 @@ def harvest(
             help="Dataverse API Token (or set DATAVERSE_API_TOKEN env var) for repositories requiring authentication.",
         ),
     ] = None,
+    json_output: Annotated[
+        bool,
+        typer.Option(
+            "--json",
+            help="Output harvest execution results and summary as JSON.",
+        ),
+    ] = False,
+    output: Annotated[
+        str | None,
+        typer.Option(
+            "--output",
+            "-o",
+            help="Write harvest execution summary to file instead of console (default: dartfx-dataverse.harvest.json).",
+        ),
+    ] = None,
 ):
     """
     Harvest and incrementally sync Dataverse metadata records across servers into local directory structures.
     """
+    start_time = time.time()
 
     if not output_dir:
         env_repo = os.environ.get("DARTFX_DATAVERSE_REPOSITORY")
@@ -2497,12 +3044,13 @@ def harvest(
     file_logger.log(f"Verbose Logging: {verbose}")
     file_logger.log("================================================================================")
 
-    console.print(
-        Panel.fit(
-            "[bold green]Dataverse Metadata Harvester & Sync CLI[/bold green]",
-            border_style="cyan",
+    if not json_output:
+        console.print(
+            Panel.fit(
+                "[bold green]Dataverse Metadata Harvester & Sync CLI[/bold green]",
+                border_style="cyan",
+            )
         )
-    )
 
     # Summary table of execution configuration
     config_table = Table(show_header=False, box=None)
@@ -2528,21 +3076,65 @@ def harvest(
     config_table.add_row("Dry Run Mode", str(dry_run))
     config_table.add_row("Verbose Logging", str(verbose))
 
-    console.print(config_table)
-    console.print()
+    if not json_output:
+        console.print(config_table)
+        console.print()
 
     # Discover Servers
     installations = get_global_installations(target_server=server, country_filter=country)
     if not installations:
+        if json_output:
+            empty_result: dict[str, Any] = {
+                "platform": "dataverse",
+                "status": "failed",
+                "timestamp": datetime.now(UTC).isoformat(),
+                "duration_seconds": round(time.time() - start_time, 2),
+                "dry_run": dry_run,
+                "summary": {"datasets": 0, "added": 0, "updated": 0, "unchanged": 0, "deleted": 0, "errors": 1},
+                "servers": [],
+                "errors": [
+                    {
+                        "server": server,
+                        "pid": "-",
+                        "url": None,
+                        "format": "-",
+                        "error_type": "NoServersFound",
+                        "reason": f"No matching Dataverse servers found for given criteria (server='{server}').",
+                    }
+                ],
+                "parameters": {
+                    "server": server,
+                    "country": country,
+                    "doi": doi,
+                    "since": since,
+                    "query": query,
+                    "formats": parsed_formats,
+                    "limit": limit,
+                    "tabular_only": effective_tabular,
+                },
+            }
+            if output:
+                out_str = str(output).strip()
+                default_name = "dartfx-dataverse.harvest.json"
+                target_name = default_name if out_str.lower() in ("auto", "__auto__", "-") else out_str
+                out_p = Path(target_name)
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                out_p.write_text(json.dumps(empty_result, indent=2, default=str) + "\n", encoding="utf-8")
+            else:
+                console.print_json(json.dumps(empty_result, default=str))
+            raise typer.Exit(code=1)
+
         console.print("[bold red]No matching Dataverse servers found for given criteria.[/bold red]")
         raise typer.Exit(code=1)
 
-    console.print(f"[bold green]Found {len(installations)} Dataverse server(s) matching criteria.[/bold green]\n")
+    if not json_output:
+        console.print(f"[bold green]Found {len(installations)} Dataverse server(s) matching criteria.[/bold green]\n")
 
     overall_stats = {"datasets": 0, "added": 0, "updated": 0, "deleted": 0, "unchanged": 0, "errors": 0}
     summary_rows = []
     all_errors = []
 
+    progress_console = Console(quiet=True) if json_output else console
     with Progress(
         SpinnerColumn(),
         TextColumn("[progress.description]{task.description}"),
@@ -2550,7 +3142,7 @@ def harvest(
         TaskProgressColumn(),
         MofNCompleteColumn(),
         TimeRemainingColumn(),
-        console=console,
+        console=progress_console,
     ) as progress:
         server_task = progress.add_task("[bold cyan]Syncing Servers...", total=len(installations))
 
@@ -2669,6 +3261,100 @@ def harvest(
             total_cnt = int(progress.tasks[dataset_task].total or 1)
             progress.update(dataset_task, completed=max(1, total_cnt), visible=False)
             progress.advance(server_task)
+
+    duration_sec = round(time.time() - start_time, 2)
+    has_successes = (overall_stats["added"] + overall_stats["updated"] + overall_stats["unchanged"]) > 0
+    if overall_stats["errors"] == 0:
+        overall_status = "success"
+    elif has_successes:
+        overall_status = "partial_success"
+    else:
+        overall_status = "failed"
+
+    servers_list: list[dict[str, Any]] = []
+    for host, country_name, datasets_cnt, added, updated, unchanged, deleted, errors in summary_rows:
+        server_url = f"https://{host}" if not host.startswith("http") else host
+        servers_list.append(
+            {
+                "hostname": host,
+                "url": server_url,
+                "country": country_name or "Global",
+                "datasets": datasets_cnt,
+                "added": added,
+                "updated": updated,
+                "unchanged": unchanged,
+                "deleted": deleted,
+                "errors": errors,
+            }
+        )
+
+    errors_list: list[dict[str, Any]] = []
+    for err in all_errors:
+        if isinstance(err, dict):
+            pid_raw = err.get("pid") or err.get("key", "Unknown")
+            fmt_display = err.get("format", "-")
+            reason_display = err.get("reason", "Unknown error")
+            err_server = err.get("server") or (pid_raw.split(" (")[0] if " (" in str(pid_raw) else None)
+            dataset_url = str(err.get("url")) if err.get("url") else format_dataset_url(pid_raw, host=err_server)
+        else:
+            pid_raw = str(err)
+            fmt_display = "-"
+            reason_display = "Error occurred"
+            err_server = None
+            dataset_url = format_dataset_url(pid_raw)
+
+        errors_list.append(
+            {
+                "server": err_server,
+                "pid": pid_raw,
+                "url": dataset_url,
+                "format": fmt_display,
+                "error_type": classify_harvest_error(reason_display),
+                "reason": reason_display,
+            }
+        )
+
+    harvest_result: dict[str, Any] = {
+        "platform": "dataverse",
+        "status": overall_status,
+        "timestamp": datetime.now(UTC).isoformat(),
+        "duration_seconds": duration_sec,
+        "dry_run": dry_run,
+        "summary": {
+            "datasets": overall_stats["datasets"],
+            "added": overall_stats["added"],
+            "updated": overall_stats["updated"],
+            "unchanged": overall_stats["unchanged"],
+            "deleted": overall_stats["deleted"],
+            "errors": overall_stats["errors"],
+        },
+        "servers": servers_list,
+        "errors": errors_list,
+        "parameters": {
+            "server": server,
+            "country": country,
+            "doi": doi,
+            "since": since,
+            "query": query,
+            "formats": parsed_formats,
+            "limit": limit,
+            "tabular_only": effective_tabular,
+        },
+    }
+
+    if output:
+        out_str = str(output).strip()
+        out_path = Path("dartfx-dataverse.harvest.json" if out_str.lower() in ("auto", "__auto__", "-") else out_str)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(harvest_result, indent=2, default=str) + "\n", encoding="utf-8")
+        if not json_output:
+            console.print(f"[bold green]✓ Harvest summary saved to:[/] {out_path}")
+
+    if json_output:
+        if not output:
+            console.print_json(json.dumps(harvest_result, default=str))
+        file_logger.log("Harvesting process completed.")
+        return harvest_result
 
     # Display final sync summary table
     console.print("\n[bold green]================ Sync Summary Report ================[/bold green]\n")
@@ -2789,6 +3475,7 @@ def harvest(
         console.print()
 
     file_logger.log("Harvesting process completed.")
+    return harvest_result
 
 
 @app.command(name="errors")

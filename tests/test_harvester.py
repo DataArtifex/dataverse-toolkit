@@ -1,3 +1,6 @@
+import json
+from pathlib import Path
+
 from dartfx.dataverse.harvester import (
     ServerHarvester,
     get_dataset_metadata_path,
@@ -781,3 +784,152 @@ def test_fetch_server_export_formats_and_support_filtering(monkeypatch):
 
     # When exporters is None (endpoint unavailable), assume True as fallback
     assert is_format_supported_on_server("croissant_slim", None) is True
+
+
+def test_get_ca_bundle_for_host(tmp_path: Path) -> None:
+    from dartfx.dataverse.harvester import get_ca_bundle_for_host
+
+    # When file does not exist
+    assert get_ca_bundle_for_host("test.dataverse.org", cache_dir=tmp_path) is None
+
+    # When file exists and non-empty
+    bundle_file = tmp_path / "test.dataverse.org.pem"
+    bundle_file.write_text("-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----", encoding="utf-8")
+    assert get_ca_bundle_for_host("test.dataverse.org", cache_dir=tmp_path) == str(bundle_file)
+
+
+def test_classify_server_availability() -> None:
+    from dartfx.dataverse.harvester import classify_server_availability
+
+    assert classify_server_availability("Online", is_dataverse=True) == "accessible"
+    assert classify_server_availability("Online (Cached)", is_dataverse=True) == "accessible"
+    assert classify_server_availability("Online (AIA Fixed)", is_dataverse=True) == "accessible"
+    assert classify_server_availability("HTTP (SSL Failed)", is_dataverse=True) == "accessible"
+    assert classify_server_availability("Auth Required", is_dataverse=True, requires_token=True) == "restricted"
+    assert classify_server_availability("Forbidden (403)", is_dataverse=True) == "restricted"
+    assert classify_server_availability("Not a Dataverse server", is_dataverse=False) == "offline"
+    assert classify_server_availability("Connection Failure", is_dataverse=False, error="timeout") == "offline"
+
+
+def test_resolve_aia_intermediate_ca(tmp_path: Path, monkeypatch) -> None:
+    from unittest.mock import MagicMock
+
+    from dartfx.dataverse.harvester import resolve_aia_intermediate_ca
+
+    mock_der = b"some_der_bytes\x00http://pki.example.org/intermediate.crt\x00more_bytes"
+
+    mock_sock = MagicMock()
+    mock_ssock = MagicMock()
+    mock_ssock.getpeercert.return_value = mock_der
+    mock_sock.__enter__.return_value = mock_sock
+    mock_ssock.__enter__.return_value = mock_ssock
+
+    monkeypatch.setattr("socket.create_connection", lambda *_args, **_kwargs: mock_sock)
+    mock_ctx = MagicMock()
+    mock_ctx.wrap_socket.return_value = mock_ssock
+    monkeypatch.setattr("ssl.create_default_context", lambda: mock_ctx)
+
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.content = b"-----BEGIN CERTIFICATE-----\nMOCK_INTERMEDIATE\n-----END CERTIFICATE-----"
+    monkeypatch.setattr("requests.get", lambda _url, **_kwargs: mock_resp)
+
+    bundle_path = resolve_aia_intermediate_ca("test.dataverse.org", cache_dir=tmp_path)
+    assert bundle_path is not None
+    assert bundle_path.exists()
+    content = bundle_path.read_text(encoding="utf-8")
+    assert "MOCK_INTERMEDIATE" in content
+
+
+def test_display_server_stats_shows_aia_fixed(monkeypatch) -> None:
+    from dartfx.dataverse.harvester import display_server_stats
+
+    inst = {
+        "hostname": "dataverse.example.org",
+        "name": "Test AIA Dataverse Server",
+        "country": "United States",
+        "country_code": "US",
+    }
+
+    stat = {
+        "is_dataverse": True,
+        "datasets": 120,
+        "files": 450,
+        "tabular_files": 200,
+        "version": "6.0",
+        "latency_seconds": 1.2,
+        "aia_repaired": True,
+        "error": None,
+    }
+
+    monkeypatch.setattr("dartfx.dataverse.harvester.get_global_installations", lambda **_kwargs: [inst])
+    monkeypatch.setattr("dartfx.dataverse.harvester.fetch_server_stats", lambda *_args, **_kwargs: stat)
+
+    records = display_server_stats(server="dataverse.example.org", format="json")
+    assert len(records) == 1
+    assert records[0]["status"] == "Online (AIA Fixed)"
+    assert records[0]["aia_repaired"] is True
+    assert records[0]["availability"] == "accessible"
+
+
+def test_display_server_stats_json_and_markdown(monkeypatch, capsys, tmp_path: Path) -> None:
+    from dartfx.dataverse.harvester import display_server_stats
+
+    inst1 = {"hostname": "dataverse.nl", "name": "DataverseNL", "country": "Netherlands", "country_code": "NL"}
+    inst2 = {
+        "hostname": "dataverse.harvard.edu",
+        "name": "Harvard Dataverse",
+        "country": "United States",
+        "country_code": "US",
+    }
+
+    mock_stats = {
+        "dataverse.nl": {
+            "is_dataverse": True,
+            "datasets": 15000,
+            "files": 60000,
+            "tabular_files": 12000,
+            "latency_seconds": 1.1,
+            "version": "6.1",
+        },
+        "dataverse.harvard.edu": {
+            "is_dataverse": True,
+            "datasets": 150000,
+            "files": 800000,
+            "tabular_files": 200000,
+            "latency_seconds": 2.2,
+            "version": "6.2",
+        },
+    }
+
+    monkeypatch.setattr("dartfx.dataverse.harvester.get_global_installations", lambda **_kwargs: [inst1, inst2])
+    monkeypatch.setattr(
+        "dartfx.dataverse.harvester.fetch_server_stats",
+        lambda host, **_kwargs: mock_stats.get(host, {"is_dataverse": False, "error": "Unknown"}),
+    )
+
+    # 1. Test JSON output
+    records = display_server_stats(format="json", sort_by="datasets", descending=True)
+    captured = capsys.readouterr()
+    assert len(records) == 2
+    assert records[0]["hostname"] == "dataverse.harvard.edu"
+    assert records[1]["hostname"] == "dataverse.nl"
+    parsed_json = json.loads(captured.out)
+    assert len(parsed_json) == 2
+    assert parsed_json[0]["datasets"] == 150000
+
+    # 2. Test Markdown output
+    records_md = display_server_stats(format="markdown")
+    captured_md = capsys.readouterr()
+    assert len(records_md) == 2
+    assert "| Hostname | Country | Version | Datasets | Files | Tabular | Tab % | Latency | Status |" in captured_md.out
+    assert "|:---|:---:|:---:|---:|---:|---:|---:|:---:|:---|" in captured_md.out
+    assert "[dataverse.nl](https://dataverse.nl)" in captured_md.out
+    assert "150,000" in captured_md.out
+    assert "165,000 total datasets indexed" in captured_md.out
+
+    # 3. Test File output
+    out_file = tmp_path / "stats.md"
+    display_server_stats(format="markdown", output=out_file)
+    assert out_file.exists()
+    assert "165,000 total datasets indexed" in out_file.read_text(encoding="utf-8")

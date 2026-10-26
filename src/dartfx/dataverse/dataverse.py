@@ -506,7 +506,7 @@ class DataverseServer(BaseModel):
         default_factory=lambda: requests_cache.CachedSession(backend="memory", cache_name="dataverse")
     )
     user_agent: str = Field(default=f"dartfx-dataverse/{__version__}")
-    ssl_verify: bool = True
+    ssl_verify: bool | str = True
 
     def __init__(
         self,
@@ -551,12 +551,21 @@ class DataverseServer(BaseModel):
         if session is None:
             session = requests_cache.CachedSession(backend="memory", cache_name="dataverse")
 
+        ssl_verify_arg = kwargs.pop("ssl_verify", True)
+        if ssl_verify_arg is True and server_inst.clean_hostname:
+            from .harvester import get_ca_bundle_for_host
+
+            cached_bundle = get_ca_bundle_for_host(server_inst.clean_hostname)
+            if cached_bundle:
+                ssl_verify_arg = cached_bundle
+
         super().__init__(
             installation=server_inst,
             api_key=api_key,
             on_api_error=on_api_error,
             on_api_success_return=on_api_success_return,
             session=session,
+            ssl_verify=ssl_verify_arg,
             **kwargs,
         )
 
@@ -583,7 +592,23 @@ class DataverseServer(BaseModel):
         headers = default_headers | headers
         # call the API
         url = f"https://{self.installation.hostname}/api/{path}"
-        response = self.session.request(method, url, headers=headers, verify=self.ssl_verify, **kwargs)
+        try:
+            response = self.session.request(method, url, headers=headers, verify=self.ssl_verify, **kwargs)
+        except requests.exceptions.SSLError as ssl_err:
+            if "unable to get local issuer certificate" in str(ssl_err) or "incomplete chain" in str(ssl_err).lower():
+                try:
+                    from .harvester import resolve_aia_intermediate_ca
+
+                    bundle = resolve_aia_intermediate_ca(self.installation.clean_hostname)
+                    if bundle:
+                        self.ssl_verify = str(bundle)
+                        response = self.session.request(method, url, headers=headers, verify=self.ssl_verify, **kwargs)
+                    else:
+                        raise ssl_err
+                except Exception:
+                    raise ssl_err from None
+            else:
+                raise
         # handle response
         actual_return_type = return_type or self.on_api_success_return
         if response.status_code == success:

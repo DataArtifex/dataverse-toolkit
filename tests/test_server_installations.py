@@ -181,3 +181,76 @@ def test_cli_stats_command_flags():
     assert "--cache-ttl" in clean_output
     assert "--timeout" in clean_output
     assert "-t" in clean_output
+
+
+def test_cli_list_command_alias_and_json(tmp_path, monkeypatch):
+    import json
+
+    from typer.testing import CliRunner
+
+    from dartfx.dataverse.cli import app
+    from dartfx.dataverse.dataverse import ServerInstallation
+
+    mock_insts = [
+        ServerInstallation(name="Test NL 1", hostname="test1.nl", country="Netherlands", launch_year="2020"),
+    ]
+    monkeypatch.setattr("dartfx.dataverse.cli.fetch_dataverse_installations", lambda **_kwargs: mock_insts)
+
+    runner = CliRunner()
+    # Test 'list' alias with --json
+    res_list = runner.invoke(app, ["list", "--json"])
+    assert res_list.exit_code == 0
+    data = json.loads(res_list.stdout)
+    assert len(data) == 1
+    assert data[0]["platform"] == "dataverse"
+    assert data[0]["hostname"] == "test1.nl"
+    assert data[0]["url"] == "https://test1.nl"
+    assert data[0]["country"] == "Netherlands"
+
+    # Test file output with -o
+    out_file = tmp_path / "insts.json"
+    res_out = runner.invoke(app, ["list", "--json", "-o", str(out_file)])
+    assert res_out.exit_code == 0
+    assert out_file.exists()
+    saved_data = json.loads(out_file.read_text(encoding="utf-8"))
+    assert saved_data[0]["platform"] == "dataverse"
+
+
+def test_cli_harvest_json_output(tmp_path, monkeypatch):
+    import json
+
+    from typer.testing import CliRunner
+
+    from dartfx.dataverse.cli import app
+
+    mock_inst = [{"hostname": "mock.dataverse.org", "country": "Global", "country_code": "US"}]
+    monkeypatch.setattr("dartfx.dataverse.harvester.get_global_installations", lambda **_kwargs: mock_inst)
+
+    class MockHarvester:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def sync(self, **_kwargs):
+            return {
+                "datasets": ["doi:10.123/1"],
+                "added": ["doi:10.123/1"],
+                "updated": [],
+                "deleted": [],
+                "unchanged": [],
+                "errors": [],
+            }
+
+    monkeypatch.setattr("dartfx.dataverse.harvester.ServerHarvester", MockHarvester)
+
+    runner = CliRunner()
+    res = runner.invoke(app, ["harvest", str(tmp_path), "--format", "croissant", "--json"])
+    assert res.exit_code == 0
+    harvest_json = json.loads(res.stdout)
+    assert harvest_json["platform"] == "dataverse"
+    assert harvest_json["status"] == "success"
+    assert harvest_json["summary"]["datasets"] == 1
+    assert harvest_json["summary"]["added"] == 1
+    assert harvest_json["summary"]["errors"] == 0
+    assert len(harvest_json["servers"]) == 1
+    assert harvest_json["servers"][0]["hostname"] == "mock.dataverse.org"
+    assert harvest_json["parameters"]["formats"] == ["croissant"]

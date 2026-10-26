@@ -5,6 +5,35 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1] - 2026-10-26
+
+### Added
+
+- **Machine-Actionable Standardized JSON Output & CLI Parity**:
+  - Added `list` command alias for `installations` with `--json`, `--markdown`/`--md`, and `-o`/`--output` support.
+  - Standardized `installations`/`list` JSON schema across toolkits (`platform="dataverse"`, `hostname`, `url`, `country`, `country_code`).
+  - Added standard `platform: "dataverse"` property to `stats` JSON records.
+  - Standardized `harvest` JSON envelope (`--json`, `-o`/`--output`) across Dataverse, NADA, and CKAN, emitting machine-actionable summary counts (`datasets`, `added`, `updated`, `deleted`, `unchanged`, `errors`), server-level progress breakdown, error manifests, and harvest parameters.
+  - Added `--json` flag to `errors` command for pipeline introspection.
+- **Authority Information Access (AIA) Intermediate CA Certificate Chasing**:
+  - Implemented `resolve_aia_intermediate_ca` to detect incomplete TLS certificate chains, inspect peer DER certificates for AIA CA Issuers HTTP endpoints, download missing intermediate CA certificates, and construct augmented PEM bundles merged with `certifi`.
+  - Added intermediate bundle caching via `get_ca_bundle_for_host` in `~/.cache/dartfx/dataverse/ca_bundles/<host>.pem`.
+  - Automatic SSL recovery in `DataverseServer.request()` and `fetch_server_stats()` with fallback to cached/fetched CA bundles before falling back to HTTP.
+  - Added AIA certificate repair diagnostic indicator in `dartfx-dataverse info` CLI output and "Online (AIA Fixed)" status in statistics tables.
+- **Multi-Format Statistics Export & Enhanced Sorting** (`dartfx-dataverse stats`):
+  - Added `--format` (`-f`) option with support for `table` (default), `json`, `markdown`/`md`, and `csv`.
+  - Added `--json` and `--markdown`/`--md` shorthand flags for rapid command-line redirection.
+  - Added `--output` (`-o`) option to write statistics directly to disk, with automatic filename resolution (`dartfx-dataverse.stats.<ext>`) when supplied bare or as `AUTO`.
+  - Added configurable sorting with `--sort` (`name`, `datasets`, `files`, `tabular`, `country`, `latency`, `status`), with `--desc` and `--asc` direction overrides.
+  - Added summary caption to Rich terminal tables and Markdown output detailing total accessible, restricted, and offline/inactive servers and aggregate datasets indexed.
+- **Tri-State Availability Classification**:
+  - Added `classify_server_availability` categorizing Dataverse installations into `accessible` (operational catalog), `restricted` (HTTP 401/403 or authentication required), and `offline` (unreachable or hard connection failure).
+- **CLI & Usability Refinements**:
+  - Standardized User-Agent header with browser compatibility token and environment variable overrides (`DATAVERSE_USER_AGENT`, `DARTFX_DATAVERSE_USER_AGENT`).
+  - Added Markdown output format to `dartfx-dataverse installations`.
+  - Updated fast performance latency badge to `[bold green]🟢⚡ {lat:.1f}s[/bold green]`.
+  - Enhanced smart dash sanitizer `_normalize_smart_dashes` to normalize bare `-o` and `--output` flags into `--output=AUTO`.
+
 ## [0.5.0] - 2026-10-05
 
 ### Added

@@ -3,7 +3,8 @@ import json
 import os
 import sys
 from enum import StrEnum
-from typing import Annotated, Literal
+from pathlib import Path
+from typing import Annotated, Any, Literal
 
 import typer
 from dotenv import find_dotenv, load_dotenv
@@ -22,16 +23,27 @@ load_dotenv(find_dotenv(usecwd=True))
 
 
 def _normalize_smart_dashes() -> None:
-    """Sanitize macOS smart dashes (en-dash, em-dash) in sys.argv to standard hyphens."""
+    """Sanitize macOS smart dashes (en-dash, em-dash) and bare -o flag in sys.argv."""
     normalized: list[str] = []
-    for arg in sys.argv:
+    i = 0
+    argv = sys.argv
+    while i < len(argv):
+        arg = argv[i]
         if any(arg.startswith(prefix) for prefix in ("-–", "—", "–", "−")):
             clean = arg.replace("-–", "--").replace("—", "--").replace("−", "-")
             if clean.startswith("–"):
                 clean = "--" + clean[1:] if len(clean) > 2 else "-" + clean[1:]
-            normalized.append(clean)
-        else:
-            normalized.append(arg)
+            arg = clean
+
+        # Check for bare -o or --output without an argument or followed by another flag
+        if arg in ("-o", "--output"):
+            if i + 1 >= len(argv) or argv[i + 1].startswith("-"):
+                normalized.append("--output=AUTO")
+                i += 1
+                continue
+
+        normalized.append(arg)
+        i += 1
     sys.argv[:] = normalized
 
 
@@ -49,6 +61,8 @@ class OutputFormat(StrEnum):
     TABLE = "table"
     JSON = "json"
     CSV = "csv"
+    MARKDOWN = "markdown"
+    MD = "md"
 
 
 def get_server(hostname: str | None = None, api_key: str | None = None) -> DataverseServer:
@@ -58,7 +72,8 @@ def get_server(hostname: str | None = None, api_key: str | None = None) -> Datav
     return DataverseServer(server=installation, api_key=api_key)
 
 
-@app.command()
+@app.command(name="list")
+@app.command(name="installations", help="Alias for 'list'. List worldwide Dataverse installations.")
 def installations(
     country: Annotated[
         str | None,
@@ -77,6 +92,29 @@ def installations(
         ),
     ] = None,
     format: Annotated[OutputFormat, typer.Option("--format", "-f", help="Output format")] = OutputFormat.TABLE,
+    json_output: Annotated[
+        bool,
+        typer.Option(
+            "--json",
+            help="Output results as JSON (shorthand for --format json).",
+        ),
+    ] = False,
+    markdown_output: Annotated[
+        bool,
+        typer.Option(
+            "--markdown",
+            "--md",
+            help="Output results as Markdown table (shorthand for --format markdown).",
+        ),
+    ] = False,
+    output: Annotated[
+        str | None,
+        typer.Option(
+            "--output",
+            "-o",
+            help="Write output to a file instead of console (default: dartfx-dataverse.installations.txt|json|md|csv).",
+        ),
+    ] = None,
     limit: Annotated[int | None, typer.Option("--limit", "-l", help="Limit the number of results")] = None,
 ) -> None:
     """List worldwide Dataverse installations."""
@@ -85,13 +123,53 @@ def installations(
     if limit:
         all_installations = all_installations[:limit]
 
-    if format == OutputFormat.JSON:
-        console.print_json(json.dumps([inst.model_dump(exclude_none=True) for inst in all_installations]))
+    if json_output:
+        effective_format = OutputFormat.JSON
+    elif markdown_output:
+        effective_format = OutputFormat.MARKDOWN
+    else:
+        effective_format = format
+
+    serialized_installations: list[dict[str, Any]] = []
+    for inst in all_installations:
+        data = inst.model_dump(exclude_none=True)
+        data["platform"] = "dataverse"
+        data["hostname"] = inst.clean_hostname or inst.hostname
+        data["url"] = inst.url
+        serialized_installations.append(data)
+
+    out_path: Path | None = None
+    if output:
+        out_str = str(output).strip()
+        if out_str.lower() in ("auto", "__auto__", "-"):
+            ext_map = {
+                OutputFormat.JSON: "json",
+                OutputFormat.MARKDOWN: "md",
+                OutputFormat.MD: "md",
+                OutputFormat.CSV: "csv",
+                OutputFormat.TABLE: "txt",
+            }
+            ext = ext_map.get(effective_format, "txt")
+            out_path = Path(f"dartfx-dataverse.installations.{ext}")
+        else:
+            out_path = Path(out_str)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if effective_format == OutputFormat.JSON:
+        json_str = json.dumps(serialized_installations, indent=2, default=str)
+        if out_path:
+            out_path.write_text(json_str + "\n", encoding="utf-8")
+            console.print(f"[bold green]✓ Installations saved to:[/] {out_path}")
+        else:
+            console.print_json(json_str)
         return
 
-    if format == OutputFormat.CSV:
+    if effective_format == OutputFormat.CSV:
+        from io import StringIO
+
+        buf = StringIO()
         writer = csv.DictWriter(
-            sys.stdout,
+            buf,
             fieldnames=["name", "hostname", "country", "country_code", "launch_year"],
         )
         writer.writeheader()
@@ -105,6 +183,32 @@ def installations(
                     "launch_year": inst.launch_year or "",
                 }
             )
+        csv_text = buf.getvalue()
+        if out_path:
+            out_path.write_text(csv_text, encoding="utf-8")
+            console.print(f"[bold green]✓ Installations saved to:[/] {out_path}")
+        else:
+            sys.stdout.write(csv_text)
+        return
+
+    if effective_format in (OutputFormat.MARKDOWN, OutputFormat.MD):
+        md_lines = [
+            "| Name | Hostname | Country | Code | Launch Year |",
+            "|:---|:---|:---:|:---:|:---:|",
+        ]
+        for inst in all_installations:
+            host = inst.clean_hostname or "N/A"
+            link = f"[{host}]({inst.url})" if inst.url else host
+            md_lines.append(
+                f"| {inst.name or 'N/A'} | {link} | {inst.country or 'N/A'} | "
+                f"{inst.country_code or '-'} | {inst.launch_year or 'N/A'} |"
+            )
+        md_text = "\n".join(md_lines) + "\n"
+        if out_path:
+            out_path.write_text(md_text, encoding="utf-8")
+            console.print(f"[bold green]✓ Installations saved to:[/] {out_path}")
+        else:
+            print(md_text, end="")
         return
 
     table = Table(title=f"Worldwide Dataverse Installations ({len(all_installations)} found)")
@@ -125,7 +229,15 @@ def installations(
             inst.launch_year or "N/A",
         )
 
-    console.print(table)
+    if out_path:
+        from rich.console import Console as FileConsole
+
+        fc = FileConsole(record=True, width=120)
+        fc.print(table)
+        out_path.write_text(fc.export_text(), encoding="utf-8")
+        console.print(f"[bold green]✓ Installations saved to:[/] {out_path}")
+    else:
+        console.print(table)
 
 
 @app.command()
@@ -162,6 +274,11 @@ def info(
     console.print(f"\n[bold cyan]Server:[/] {server_info.get('data', {}).get('message', 'N/A')}")
     console.print(f"[bold cyan]Version:[/] {version_info.get('data', {}).get('version', 'N/A')}")
     console.print(f"[bold cyan]Build:[/] {version_info.get('data', {}).get('build', 'N/A')}")
+    if isinstance(server.ssl_verify, str) and "ca_bundles" in server.ssl_verify:
+        console.print(
+            "[bold cyan]TLS/SSL:[/] [green]Repaired via AIA Intermediate CA bundle[/green] "
+            f"([dim]{server.ssl_verify}[/dim])"
+        )
 
     formats_data = export_formats.get("data", {})
     if formats_data:
@@ -451,9 +568,94 @@ def stats(
             help="HTTP request timeout in seconds per server query (default: 10).",
         ),
     ] = 10,
+    workers: Annotated[
+        int,
+        typer.Option(
+            "--workers",
+            "--threads",
+            "-w",
+            help="Number of concurrent worker threads for querying servers (default: 8).",
+        ),
+    ] = 8,
+    repo_dir: Annotated[
+        str | None,
+        typer.Option(
+            "--repo-dir",
+            "-d",
+            envvar=["DARTFX_DATAVERSE_REPOSITORY", "DATAVERSE_REPOSITORY"],
+            help="Repository storage root directory (defaults to DARTFX_DATAVERSE_REPOSITORY or .cache).",
+        ),
+    ] = None,
+    sort: Annotated[
+        str,
+        typer.Option(
+            "--sort",
+            help="Sort results by column: name, datasets, files, tabular, country, latency, status.",
+        ),
+    ] = "name",
+    desc: Annotated[
+        bool,
+        typer.Option(
+            "--desc",
+            help="Force descending sort order.",
+        ),
+    ] = False,
+    asc: Annotated[
+        bool,
+        typer.Option(
+            "--asc",
+            help="Force ascending sort order.",
+        ),
+    ] = False,
+    format: Annotated[
+        OutputFormat,
+        typer.Option(
+            "--format",
+            "-f",
+            help="Output format: table (default), json, markdown, or csv.",
+        ),
+    ] = OutputFormat.TABLE,
+    json_output: Annotated[
+        bool,
+        typer.Option(
+            "--json",
+            help="Output results as JSON (shorthand for --format json).",
+        ),
+    ] = False,
+    markdown_output: Annotated[
+        bool,
+        typer.Option(
+            "--markdown",
+            "--md",
+            help="Output results as Markdown table (shorthand for --format markdown).",
+        ),
+    ] = False,
+    output: Annotated[
+        str | None,
+        typer.Option(
+            "--output",
+            "-o",
+            help="Write output to a file instead of console (default: dartfx-dataverse.stats.txt|json|md|csv).",
+        ),
+    ] = None,
 ) -> None:
     """Display live dataset, total file, and tabular data file counts for Dataverse servers."""
+    from pathlib import Path
+
     from dartfx.dataverse.harvester import display_server_stats
+
+    descending: bool | None = None
+    if asc:
+        descending = False
+    elif desc:
+        descending = True
+
+    if json_output:
+        effective_format = OutputFormat.JSON
+    elif markdown_output:
+        effective_format = OutputFormat.MARKDOWN
+    else:
+        effective_format = format
 
     display_server_stats(
         server=server,
@@ -463,6 +665,12 @@ def stats(
         refresh_cache=refresh,
         cache_ttl_hours=float(cache_ttl),
         timeout=timeout,
+        repo_root=Path(repo_dir) if repo_dir else None,
+        workers=workers,
+        sort_by=sort,
+        descending=descending,
+        format=effective_format.value,
+        output=output,
     )
 
 
@@ -491,6 +699,13 @@ def errors(
             help="Output format: table (default), json, or csv.",
         ),
     ] = OutputFormat.TABLE,
+    json_output: Annotated[
+        bool,
+        typer.Option(
+            "--json",
+            help="Output results as JSON (shorthand for --format json).",
+        ),
+    ] = False,
     by_format: Annotated[
         bool,
         typer.Option(
@@ -519,7 +734,9 @@ def errors(
 
     analysis = analyze_harvest_errors(repo_dir=repo_dir, server=server)
 
-    if format == OutputFormat.JSON:
+    effective_format = OutputFormat.JSON if json_output else format
+
+    if effective_format == OutputFormat.JSON:
         console.print_json(json.dumps(analysis, indent=2))
         return
 

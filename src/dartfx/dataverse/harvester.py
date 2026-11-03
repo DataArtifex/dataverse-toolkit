@@ -238,6 +238,25 @@ DEFAULT_REQUEST_HEADERS: dict[str, str] = {
 }
 
 
+def get_repository_root_from_env() -> Path | None:
+    """Resolve repository storage root directory from recognized environment variables.
+
+    Checks in order:
+    1. DARTFX_DATAVERSE_REPOSITORY_ROOT
+    2. DARTFX_DATAVERSE_REPOSITORY
+    3. DATAVERSE_REPOSITORY
+    """
+    for var in (
+        "DARTFX_DATAVERSE_REPOSITORY_ROOT",
+        "DARTFX_DATAVERSE_REPOSITORY",
+        "DATAVERSE_REPOSITORY",
+    ):
+        val = os.environ.get(var)
+        if val and val.strip():
+            return Path(val.strip())
+    return None
+
+
 def resolve_server_token(
     host: str | None = None,
     repo_root: Path | None = None,
@@ -264,9 +283,9 @@ def resolve_server_token(
     search_dirs = []
     if repo_root:
         search_dirs.append(repo_root)
-    env_repo = os.environ.get("DARTFX_DATAVERSE_REPOSITORY")
+    env_repo = get_repository_root_from_env()
     if env_repo:
-        search_dirs.append(Path(env_repo))
+        search_dirs.append(env_repo)
     search_dirs.append(Path.cwd())
     for d in search_dirs:
         if d:
@@ -723,7 +742,8 @@ def analyze_harvest_errors(
 
     Args:
         repo_dir: Path to the harvested repository root directory or a specific server directory.
-                  If None, checks DARTFX_DATAVERSE_REPOSITORY env var or current directory.
+                  If None, checks recognized environment variables (DARTFX_DATAVERSE_REPOSITORY_ROOT,
+                  DARTFX_DATAVERSE_REPOSITORY, DATAVERSE_REPOSITORY) or current directory.
         server: Optional server hostname filter (or 'ALL').
 
     Returns:
@@ -738,8 +758,8 @@ def analyze_harvest_errors(
         - records: list of individual error dicts with details
     """
     if repo_dir is None:
-        env_dir = os.environ.get("DARTFX_DATAVERSE_REPOSITORY")
-        base_path = Path(env_dir).resolve() if env_dir else Path.cwd()
+        env_dir = get_repository_root_from_env()
+        base_path = env_dir.resolve() if env_dir else Path.cwd()
     else:
         base_path = Path(repo_dir).resolve()
 
@@ -1361,9 +1381,9 @@ def fetch_server_stats(
 
     target_repo = repo_root
     if not target_repo:
-        env_repo = os.environ.get("DARTFX_DATAVERSE_REPOSITORY")
+        env_repo = get_repository_root_from_env()
         if env_repo:
-            target_repo = Path(env_repo)
+            target_repo = env_repo
         else:
             target_repo = Path.cwd() / ".cache"
 
@@ -2988,14 +3008,14 @@ def harvest(
     start_time = time.time()
 
     if not output_dir:
-        env_repo = os.environ.get("DARTFX_DATAVERSE_REPOSITORY")
+        env_repo = get_repository_root_from_env()
         if env_repo:
-            output_dir = Path(env_repo)
+            output_dir = env_repo
 
     if not output_dir:
         console.print(
             "[bold red]Error: Missing required argument 'OUTPUT_DIR' "
-            "(or set DARTFX_DATAVERSE_REPOSITORY env var).[/bold red]"
+            "(or set DARTFX_DATAVERSE_REPOSITORY_ROOT or DARTFX_DATAVERSE_REPOSITORY env var).[/bold red]"
         )
         console.print(
             "[yellow]Usage: uv run dartfx-dataverse harvest <OUTPUT_DIR> --format <FORMAT> [OPTIONS][/yellow]"
@@ -3483,7 +3503,10 @@ def harvest_errors_command(
     repo_dir: Annotated[
         Path | None,
         typer.Argument(
-            help="Repository root directory or server directory (defaults to DARTFX_DATAVERSE_REPOSITORY or ./).",
+            help=(
+                "Repository root directory or server directory "
+                "(defaults to DARTFX_DATAVERSE_REPOSITORY_ROOT, DARTFX_DATAVERSE_REPOSITORY, or ./)."
+            ),
         ),
     ] = None,
     server: Annotated[

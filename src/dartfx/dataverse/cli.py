@@ -582,8 +582,15 @@ def stats(
         typer.Option(
             "--repo-dir",
             "-d",
-            envvar=["DARTFX_DATAVERSE_REPOSITORY", "DATAVERSE_REPOSITORY"],
-            help="Repository storage root directory (defaults to DARTFX_DATAVERSE_REPOSITORY or .cache).",
+            envvar=[
+                "DARTFX_DATAVERSE_REPOSITORY_ROOT",
+                "DARTFX_DATAVERSE_REPOSITORY",
+                "DATAVERSE_REPOSITORY",
+            ],
+            help=(
+                "Repository storage root directory "
+                "(defaults to DARTFX_DATAVERSE_REPOSITORY_ROOT, DARTFX_DATAVERSE_REPOSITORY, or .cache)."
+            ),
         ),
     ] = None,
     sort: Annotated[
@@ -679,7 +686,10 @@ def errors(
     repo_dir: Annotated[
         str | None,
         typer.Argument(
-            help="Path to repository storage root directory (defaults to DARTFX_DATAVERSE_REPOSITORY or ./).",
+            help=(
+                "Path to repository storage root directory "
+                "(defaults to DARTFX_DATAVERSE_REPOSITORY_ROOT, DARTFX_DATAVERSE_REPOSITORY, or ./)."
+            ),
         ),
     ] = None,
     server: Annotated[

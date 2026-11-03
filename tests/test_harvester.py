@@ -110,10 +110,42 @@ def test_server_harvester_manifest(tmp_path):
 
 def test_token_resolution_with_repository_env(tmp_path, monkeypatch):
     test_host = "dataverse.unc.edu"
+    monkeypatch.delenv("DARTFX_DATAVERSE_REPOSITORY_ROOT", raising=False)
     monkeypatch.setenv("DARTFX_DATAVERSE_REPOSITORY", str(tmp_path))
     save_server_token(test_host, "saved-token-999", repo_root=tmp_path)
     # resolve without passing repo_root explicitly
     assert resolve_server_token(test_host) == "saved-token-999"
+
+
+def test_token_resolution_with_repository_root_env(tmp_path, monkeypatch):
+    test_host = "dataverse.unc.edu"
+    monkeypatch.delenv("DARTFX_DATAVERSE_REPOSITORY", raising=False)
+    monkeypatch.setenv("DARTFX_DATAVERSE_REPOSITORY_ROOT", str(tmp_path))
+    save_server_token(test_host, "saved-token-888", repo_root=tmp_path)
+    # resolve without passing repo_root explicitly
+    assert resolve_server_token(test_host) == "saved-token-888"
+
+
+def test_get_repository_root_from_env(monkeypatch):
+    from dartfx.dataverse.harvester import get_repository_root_from_env
+
+    # 1. When none are set
+    monkeypatch.delenv("DARTFX_DATAVERSE_REPOSITORY_ROOT", raising=False)
+    monkeypatch.delenv("DARTFX_DATAVERSE_REPOSITORY", raising=False)
+    monkeypatch.delenv("DATAVERSE_REPOSITORY", raising=False)
+    assert get_repository_root_from_env() is None
+
+    # 2. DATAVERSE_REPOSITORY fallback
+    monkeypatch.setenv("DATAVERSE_REPOSITORY", "/path/fallback")
+    assert get_repository_root_from_env() == Path("/path/fallback")
+
+    # 3. DARTFX_DATAVERSE_REPOSITORY priority over DATAVERSE_REPOSITORY
+    monkeypatch.setenv("DARTFX_DATAVERSE_REPOSITORY", "/path/repo")
+    assert get_repository_root_from_env() == Path("/path/repo")
+
+    # 4. DARTFX_DATAVERSE_REPOSITORY_ROOT priority over DARTFX_DATAVERSE_REPOSITORY
+    monkeypatch.setenv("DARTFX_DATAVERSE_REPOSITORY_ROOT", "/path/root")
+    assert get_repository_root_from_env() == Path("/path/root")
 
 
 def test_fetch_server_stats_caching(tmp_path):

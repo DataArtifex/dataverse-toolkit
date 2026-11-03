@@ -26,7 +26,7 @@ uv run dartfx-dataverse harvest <OUTPUT_DIR> --format <FORMAT> [OPTIONS]
 
 | Parameter | Type | Required / Default | Description |
 | :--- | :---: | :---: | :--- |
-| **`OUTPUT_DIR`** | Positional Argument (Path) | **Required** | Repository root directory on local disk where server subdirectories will be created. |
+| **`OUTPUT_DIR`** | Positional Argument (Path) | *(Optional if env var set)* | Repository root directory on local disk where server subdirectories will be created. Defaults to `DARTFX_DATAVERSE_REPOSITORY_ROOT` or `DARTFX_DATAVERSE_REPOSITORY` environment variables. |
 | **`--format` / `-f`** | Option (List / String) | **Required** | Target metadata format(s): `croissant`, `croissant_slim`, `native`, `ddi`, `oai_ddi`, `schema.org`, `datacite`, `oai_ore`, `dcterms`, or `all`. Accepts comma-separated values (`croissant,native,oai_ore`), repeated flags (`-f native -f oai_ddi`), or `all`. |
 | **`--server` / `-s`** | Option (String) | `ALL` | Target Dataverse server hostname (e.g. `dataverse.nl`, `dataverse.harvard.edu`) or `ALL`. |
 | **`--country` / `-c`** | Option (String) | *(None)* | Filter Dataverse servers by 2-letter ISO 3166-1 Alpha-2 code (`NL`, `US`, `FR`, `DE`, `CA`, `GB`). Uses an internal crosswalk engine mapping raw country names to 2-letter ISO codes. |

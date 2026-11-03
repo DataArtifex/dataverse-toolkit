@@ -75,8 +75,12 @@ You can customize default connection settings using environment variables or a l
      - Default API token for authenticated queries.
    * - ``DARTFX_DATAVERSE_API_KEY``
      - Alternative package-specific API token variable.
+   * - ``DARTFX_DATAVERSE_REPOSITORY_ROOT``
+     - Primary environment variable for the local storage root directory.
    * - ``DARTFX_DATAVERSE_REPOSITORY``
-     - Default local storage root directory for the metadata harvester and catalog cache.
+     - Alternative package-specific repository root directory variable.
+   * - ``DATAVERSE_REPOSITORY``
+     - Generic fallback repository root directory variable.
 
 Example ``.env`` file:
 
@@ -468,7 +472,7 @@ Syntax
 Arguments & Options
 ~~~~~~~~~~~~~~~~~~~
 
-* ``REPO_DIR`` *(positional, optional)*: Local storage repository root directory (or specific server subdirectory). Defaults to ``DARTFX_DATAVERSE_REPOSITORY`` env var or current directory.
+* ``REPO_DIR`` *(positional, optional)*: Local storage repository root directory (or specific server subdirectory). Defaults to ``DARTFX_DATAVERSE_REPOSITORY_ROOT`` / ``DARTFX_DATAVERSE_REPOSITORY`` env var or current directory.
 * ``--server``, ``-s`` *(string)*: Filter error report by server hostname or ``ALL`` (default: ``ALL``).
 * ``--by-format`` *(flag)*: Breakdown error counts into a matrix by metadata format (Croissant, Croissant Slim, Native, DDI, OAI-DDI, Schema.org, DataCite, OAI-ORE, DCTerms).
 * ``--by-server`` *(flag)*: Breakdown error counts by server repository hostname.

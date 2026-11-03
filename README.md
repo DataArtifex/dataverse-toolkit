@@ -301,7 +301,7 @@ This is an early development release. Expect the unexpected and breaking changes
 - [x] Real-time query response latency indicators and performance ratings (`⚡`, `🟢`, `🟡`, `🔴`)
 - [x] Fine-grained SSL certificate diagnostics and chain verification
 - [x] Support for multi-format exports (`croissant`, `native`, `ddi`, `schema.org`, `datacite`)
-- [x] Local storage root management via `DARTFX_DATAVERSE_REPOSITORY`
+- [x] Local storage root management via `DARTFX_DATAVERSE_REPOSITORY_ROOT` / `DARTFX_DATAVERSE_REPOSITORY`
 - [x] Automatic `.env` loading using `python-dotenv`
 - [x] Fast timestamp checks and SHA-256 hash manifest verification
 - [x] Single-notice error classification and auto-skipping for unsupported format exporters

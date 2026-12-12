@@ -232,10 +232,163 @@ def format_dataset_url(pid: str | None, host: str | None = None) -> str | None:
     return None
 
 
+DEFAULT_API_USER_AGENT: str = (
+    f"dartfx-dataverse/{__version__} (DataverseClient; +https://github.com/DataArtifex/dataverse-toolkit)"
+)
+
+DEFAULT_BROWSER_USER_AGENT: str = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+)
+
 DEFAULT_REQUEST_HEADERS: dict[str, str] = {
-    "User-Agent": f"Mozilla/5.0 (compatible; dartfx-dataverse/{__version__}; +https://github.com/DataArtifex/dataverse-toolkit)",
+    "User-Agent": DEFAULT_API_USER_AGENT,
     "Accept": "application/json, text/plain, */*",
 }
+
+# Runtime cache mapping host -> preferred User-Agent header
+_HOST_USER_AGENT_PREFERENCE: dict[str, str] = {}
+
+
+def is_waf_or_bot_challenge_response(
+    status_code: int,
+    text: str | None = None,
+    headers: dict[str, str] | requests.structures.CaseInsensitiveDict | None = None,
+) -> bool:
+    """Determine whether an HTTP response is a WAF, anti-bot challenge, or PoW interstitial.
+
+    Detects:
+    - Anubis anti-bot PoW interstitial (HTML challenge, 'not a bot', 'anubis', Set-Cookie: techaro.lol-anubis-*)
+    - Cloudflare WAF / Bot Management challenge (HTML challenge, 'just a moment', 'cf-chl-bypass')
+    - AWS WAF / Imperva / Akamai challenge pages
+    """
+    if status_code in (403, 429, 202):
+        if not text:
+            return True
+        t_low = text.lower()
+        if any(
+            k in t_low
+            for k in (
+                "cloudflare",
+                "challenge",
+                "bot protection",
+                "anubis",
+                "security check",
+                "captcha",
+                "ddos-guard",
+                "access denied",
+                "just a moment",
+            )
+        ):
+            return True
+
+    if text:
+        t_low = text.lower()
+        if "<html" in t_low and any(
+            k in t_low
+            for k in (
+                "making sure you're not a bot",
+                "not a bot",
+                "anubis",
+                "techaro.lol",
+                "cloudflare",
+                "just a moment...",
+                "security challenge",
+            )
+        ):
+            return True
+
+    if headers:
+        cookie_header = str(headers.get("Set-Cookie", "")).lower()
+        if "techaro.lol-anubis" in cookie_header:
+            return True
+
+    return False
+
+
+def smart_request(
+    method: str,
+    url: str,
+    headers: dict[str, str] | None = None,
+    timeout: int | float = 20,
+    session: requests.Session | None = None,
+    **kwargs: Any,
+) -> requests.Response:
+    """Execute an HTTP request with adaptive User-Agent failover between API and Browser profiles.
+
+    If an explicit User-Agent is set via environment variable (DATAVERSE_USER_AGENT /
+    DARTFX_DATAVERSE_USER_AGENT), that custom User-Agent is always prioritized.
+
+    Otherwise:
+    - Starts with either the cached preferred UA for this host, or DEFAULT_API_USER_AGENT.
+    - If the server responds with a WAF, anti-bot challenge (Anubis, Cloudflare, etc.), or 403 HTML,
+      retries automatically with the alternative profile (API <-> Browser).
+    - Caches the working profile per hostname for subsequent calls.
+    """
+    parsed = urllib.parse.urlparse(url)
+    host = parsed.netloc.split(":")[0].strip().lower()
+
+    custom_ua = os.environ.get("DATAVERSE_USER_AGENT") or os.environ.get("DARTFX_DATAVERSE_USER_AGENT")
+    req_headers = dict(headers or {})
+
+    # If the user explicitly provided a custom UA via env, honor it directly
+    if custom_ua and custom_ua.strip():
+        req_headers["User-Agent"] = custom_ua.strip()
+        client = session or requests
+        return client.request(method, url, headers=req_headers, timeout=timeout, **kwargs)
+
+    # Determine initial UA (check host preference cache or default to API UA)
+    current_ua = _HOST_USER_AGENT_PREFERENCE.get(host) or req_headers.get("User-Agent") or DEFAULT_API_USER_AGENT
+    req_headers["User-Agent"] = current_ua
+
+    client = session or requests
+    if method.lower() == "get" and hasattr(client, "get"):
+        response = client.get(url, headers=req_headers, timeout=timeout, **kwargs)
+    elif hasattr(client, "request"):
+        response = client.request(method, url, headers=req_headers, timeout=timeout, **kwargs)
+    else:
+        response = requests.request(method, url, headers=req_headers, timeout=timeout, **kwargs)
+
+    # Check if this response triggered a WAF / Bot challenge
+    resp_text = getattr(response, "text", "") or ""
+    resp_headers = getattr(response, "headers", {}) or {}
+    resp_status = getattr(response, "status_code", 200)
+
+    if is_waf_or_bot_challenge_response(resp_status, resp_text, resp_headers):
+        # Choose the alternative UA
+        alt_ua = (
+            DEFAULT_API_USER_AGENT
+            if current_ua == DEFAULT_BROWSER_USER_AGENT or current_ua.startswith("Mozilla/")
+            else DEFAULT_BROWSER_USER_AGENT
+        )
+
+        alt_headers = dict(req_headers)
+        alt_headers["User-Agent"] = alt_ua
+
+        try:
+            if method.lower() == "get" and hasattr(client, "get"):
+                alt_response = client.get(url, headers=alt_headers, timeout=timeout, **kwargs)
+            elif hasattr(client, "request"):
+                alt_response = client.request(method, url, headers=alt_headers, timeout=timeout, **kwargs)
+            else:
+                alt_response = requests.request(method, url, headers=alt_headers, timeout=timeout, **kwargs)
+            alt_text = getattr(alt_response, "text", "") or ""
+            alt_headers_resp = getattr(alt_response, "headers", {}) or {}
+            alt_status = getattr(alt_response, "status_code", 200)
+            if not is_waf_or_bot_challenge_response(alt_status, alt_text, alt_headers_resp):
+                # The fallback succeeded! Cache this preference for the host
+                if host:
+                    _HOST_USER_AGENT_PREFERENCE[host] = alt_ua
+                return alt_response
+        except Exception:
+            pass
+
+    # If successful and no preference yet, cache current UA
+    if host and resp_status == 200 and not is_waf_or_bot_challenge_response(resp_status, resp_text, resp_headers):
+        if host not in _HOST_USER_AGENT_PREFERENCE:
+            _HOST_USER_AGENT_PREFERENCE[host] = current_ua
+
+    return response
 
 
 def get_repository_root_from_env() -> Path | None:
@@ -472,7 +625,7 @@ def fetch_server_export_formats(
     headers = get_request_headers(host=host, api_token=api_token, repo_root=repo_root)
 
     try:
-        r = requests.get(url, headers=headers, timeout=timeout)
+        r = smart_request("get", url, headers=headers, timeout=timeout)
         if r.status_code == 200:
             data = r.json()
             if isinstance(data, dict) and data.get("status") == "OK":
@@ -638,7 +791,7 @@ def classify_harvest_error(reason: str | None) -> str:
     ):
         return "HTTP 403: Restricted Dataset (Authentication Required)"
 
-    # 6. Bot Protection / WAF (Cloudflare, AWS WAF, Akamai, Captcha)
+    # 6. Bot Protection / WAF (Cloudflare, AWS WAF, Akamai, Anubis, Captcha)
     if any(
         k in r_low
         for k in [
@@ -648,6 +801,7 @@ def classify_harvest_error(reason: str | None) -> str:
             "captcha",
             "ddos-guard",
             "incapsula",
+            "anubis",
         ]
     ):
         return "HTTP 403: Forbidden / Bot Protection (WAF)"
@@ -1234,7 +1388,8 @@ def _probe_dataverse_url(
     }
 
     try:
-        r_ds = requests.get(
+        r_ds = smart_request(
+            "get",
             f"{base_url}/api/search?q={encoded_query}&type=dataset&per_page=1",
             headers=headers,
             timeout=timeout,
@@ -1247,7 +1402,8 @@ def _probe_dataverse_url(
                     stats["is_dataverse"] = True
                     stats["datasets"] = data.get("data", {}).get("total_count", 0)
                     try:
-                        r_ver = requests.get(
+                        r_ver = smart_request(
+                            "get",
                             f"{base_url}/api/info/version",
                             headers=headers,
                             timeout=min(timeout, 5),
@@ -1269,6 +1425,7 @@ def _probe_dataverse_url(
                     or "not a bot" in text_low
                     or "cloudflare" in text_low
                     or "challenge" in text_low
+                    or "anubis" in text_low
                 ):
                     stats["error"] = "WAF / Bot Protection Interstitial"
                 else:
@@ -1276,7 +1433,8 @@ def _probe_dataverse_url(
                 return stats
         elif r_ds.status_code == 401:
             try:
-                r_ver = requests.get(
+                r_ver = smart_request(
+                    "get",
                     f"{base_url}/api/info/version",
                     headers=headers,
                     timeout=timeout,
@@ -1295,7 +1453,8 @@ def _probe_dataverse_url(
             return stats
         elif r_ds.status_code == 403:
             try:
-                r_ver = requests.get(
+                r_ver = smart_request(
+                    "get",
                     f"{base_url}/api/info/version",
                     headers=headers,
                     timeout=timeout,
@@ -1494,7 +1653,7 @@ def fetch_server_stats(
 
     def _fetch_file_count(url: str) -> int:
         try:
-            r = requests.get(url, headers=headers, timeout=timeout, **file_kwargs)
+            r = smart_request("get", url, headers=headers, timeout=timeout, **file_kwargs)
             if r.status_code == 200:
                 data = r.json()
                 if isinstance(data, dict) and "data" in data:
@@ -1608,7 +1767,7 @@ def fetch_active_datasets(
         file_logger.log(f"[API] GET {url}")
 
         try:
-            r = requests.get(url, headers=headers, timeout=20)
+            r = smart_request("get", url, headers=headers, timeout=20)
             if r.status_code != 200:
                 msg = f"[API] Search API error HTTP {r.status_code}"
                 if verbose:
@@ -1793,7 +1952,7 @@ def fetch_metadata_record(
             console.print(f"[dim]  [API] Fetching Croissant ML record for PID: {pid}[/dim]")
         url = f"{base_host}/api/datasets/export?exporter=croissant&persistentId={urllib.parse.quote(pid)}"
         try:
-            r = requests.get(url, headers=headers, timeout=20)
+            r = smart_request("get", url, headers=headers, timeout=20)
             if r.status_code == 200:
                 if r.content and len(r.content.strip()) > 0:
                     return r.content, ".croissant.json", None
@@ -1831,7 +1990,7 @@ def fetch_metadata_record(
         if verbose:
             console.print(f"[dim]  [API] GET {url}[/dim]")
         try:
-            r = requests.get(url, headers=headers, timeout=20)
+            r = smart_request("get", url, headers=headers, timeout=20)
             if r.status_code == 200:
                 if r.content and len(r.content.strip()) > 0:
                     return r.content, ".croissant-slim.json", None
@@ -1852,7 +2011,7 @@ def fetch_metadata_record(
         if verbose:
             console.print(f"[dim]  [API] GET {url}[/dim]")
         try:
-            r = requests.get(url, headers=headers, timeout=20)
+            r = smart_request("get", url, headers=headers, timeout=20)
             if r.status_code == 200:
                 if r.content and len(r.content.strip()) > 0:
                     return r.content, ".dataverse.json", None
@@ -1873,7 +2032,7 @@ def fetch_metadata_record(
         if verbose:
             console.print(f"[dim]  [API] GET {url}[/dim]")
         try:
-            r = requests.get(url, headers=headers, timeout=20)
+            r = smart_request("get", url, headers=headers, timeout=20)
             if r.status_code == 200:
                 if r.content and len(r.content.strip()) > 0:
                     return r.content, ".ddi-c.xml", None
@@ -1894,7 +2053,7 @@ def fetch_metadata_record(
         if verbose:
             console.print(f"[dim]  [API] GET {url}[/dim]")
         try:
-            r = requests.get(url, headers=headers, timeout=20)
+            r = smart_request("get", url, headers=headers, timeout=20)
             if r.status_code == 200:
                 if r.content and len(r.content.strip()) > 0:
                     return r.content, ".oai-ddi.xml", None
@@ -1915,7 +2074,7 @@ def fetch_metadata_record(
         if verbose:
             console.print(f"[dim]  [API] GET {url}[/dim]")
         try:
-            r = requests.get(url, headers=headers, timeout=20)
+            r = smart_request("get", url, headers=headers, timeout=20)
             if r.status_code == 200:
                 if r.content and len(r.content.strip()) > 0:
                     return r.content, ".schema.json", None
@@ -1936,7 +2095,7 @@ def fetch_metadata_record(
         if verbose:
             console.print(f"[dim]  [API] GET {url}[/dim]")
         try:
-            r = requests.get(url, headers=headers, timeout=20)
+            r = smart_request("get", url, headers=headers, timeout=20)
             if r.status_code == 200:
                 if r.content and len(r.content.strip()) > 0:
                     return r.content, ".datacite.xml", None
@@ -1957,7 +2116,7 @@ def fetch_metadata_record(
         if verbose:
             console.print(f"[dim]  [API] GET {url}[/dim]")
         try:
-            r = requests.get(url, headers=headers, timeout=20)
+            r = smart_request("get", url, headers=headers, timeout=20)
             if r.status_code == 200:
                 if r.content and len(r.content.strip()) > 0:
                     return r.content, ".ore.json", None
@@ -1978,7 +2137,7 @@ def fetch_metadata_record(
         if verbose:
             console.print(f"[dim]  [API] GET {url}[/dim]")
         try:
-            r = requests.get(url, headers=headers, timeout=20)
+            r = smart_request("get", url, headers=headers, timeout=20)
             if r.status_code == 200:
                 if r.content and len(r.content.strip()) > 0:
                     return r.content, ".dcterms.xml", None
@@ -2016,7 +2175,7 @@ def fetch_oai_deletions(
         console.print(f"[dim]  [OAI] GET {oai_url}[/dim]")
 
     try:
-        r = requests.get(oai_url, headers=headers, timeout=20)
+        r = smart_request("get", oai_url, headers=headers, timeout=20)
         if r.status_code == 200:
             root = ET.fromstring(r.content)
             # Namespace map for OAI-PMH

@@ -35,6 +35,10 @@
 - Search datasets, dataverses, and files
 - Advanced search with filters, facets, and geographic queries
 - Retrieve dataset metadata and export formats
+- High-level `DataverseDataset` wrapper with optional DDI XML variable enrichment for ingested tabular files
+- Generate DCAT (`ap-hvd`, `ap`, `us`, `w3c`), CDIF 2.0 (`discovery`, `data_description`, combined, search results), Croissant (`crosswalk`, `native`, `auto`), DDI-Codebook (`xml`, `json`, `auto`), DDI-CDI, Markdown, and client code snippets
+- `dartfx-crosswalk` plugin (`dataverse@6.0`) covering core `citation`, `geospatial`, and `socialscience` metadata blocks
+- Bundled static known servers registry (`get_known_servers()`)
 - Paginated result handling
 - Comprehensive error handling
 - Request caching support

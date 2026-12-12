@@ -1,0 +1,12 @@
+from dartfx.dataverse import DataverseDataset, DataverseServer
+
+server = DataverseServer(server="{{ host }}")
+dataset = DataverseDataset(server=server, persistent_id="{{ pid }}")
+
+# Native Dataverse JSON metadata
+meta = dataset.get_native_data()
+print(meta)
+
+# DDI-Codebook XML export
+ddi_xml = dataset.get_ddi_codebook(pretty=True)
+print(ddi_xml[:500])

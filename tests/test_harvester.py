@@ -965,3 +965,55 @@ def test_display_server_stats_json_and_markdown(monkeypatch, capsys, tmp_path: P
     display_server_stats(format="markdown", output=out_file)
     assert out_file.exists()
     assert "165,000 total datasets indexed" in out_file.read_text(encoding="utf-8")
+
+
+def test_smart_request_adaptive_failover(monkeypatch):
+    from dartfx.dataverse.harvester import (
+        _HOST_USER_AGENT_PREFERENCE,
+        DEFAULT_API_USER_AGENT,
+        DEFAULT_BROWSER_USER_AGENT,
+        smart_request,
+    )
+
+    test_host = "adaptive-test.org"
+    _HOST_USER_AGENT_PREFERENCE.pop(test_host, None)
+
+    class MockResponse:
+        def __init__(self, status_code: int, text: str, headers: dict | None = None):
+            self.status_code = status_code
+            self.text = text
+            self.headers = headers or {}
+
+    calls = []
+
+    def mock_request(_method, _url, headers=None, **_kwargs):
+        ua = headers.get("User-Agent") if headers else None
+        calls.append(ua)
+        if ua == DEFAULT_API_USER_AGENT:
+            # Simulates an anti-bot challenge on API UA
+            return MockResponse(
+                403,
+                "<html><body>Just a moment... Cloudflare challenge</body></html>",
+                {"Set-Cookie": "__cf_bm=123"},
+            )
+        else:
+            # Browser UA passes through
+            return MockResponse(200, '{"status": "OK", "data": {}}')
+
+    monkeypatch.setattr("requests.request", mock_request)
+    monkeypatch.setattr("requests.get", lambda url, headers=None, **kw: mock_request("get", url, headers=headers, **kw))
+
+    resp = smart_request("get", f"https://{test_host}/api/info/version")
+    assert resp.status_code == 200
+    assert len(calls) == 2
+    assert calls[0] == DEFAULT_API_USER_AGENT
+    assert calls[1] == DEFAULT_BROWSER_USER_AGENT
+    # Preference cached
+    assert _HOST_USER_AGENT_PREFERENCE[test_host] == DEFAULT_BROWSER_USER_AGENT
+
+    # Subsequent request uses cached preference directly
+    calls.clear()
+    resp2 = smart_request("get", f"https://{test_host}/api/info/version")
+    assert resp2.status_code == 200
+    assert len(calls) == 1
+    assert calls[0] == DEFAULT_BROWSER_USER_AGENT

@@ -1,0 +1,8 @@
+# Dataverse Native API JSON
+curl -s "{{ json_url }}" | jq .
+
+# Dataverse DDI-Codebook XML export
+curl -s "{{ ddi_url }}"
+
+# Dataverse Schema.org JSON-LD export
+curl -s "{{ schema_org_url }}" | jq .

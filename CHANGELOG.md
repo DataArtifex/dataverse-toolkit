@@ -5,11 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-12
+
+### Added
+
+- **High-Level `DataverseDataset` Model** (`dartfx.dataverse.dataset`): Wraps Dataverse persistent-ID datasets with lazy native JSON loading, upstream exporter helpers (`ddi`, `schema.org`, `croissant`), tabular file detection, optional DDI XML variable enrichment, Croissant (`crosswalk`, `ddi`, `native`, `auto`), DDI-Codebook (`xml`, `json`, `auto`), DDI-CDI with allocation stats, DCAT, CDIF 2.0, FAIR metadata, Markdown, and Jinja2 client code snippet templates (`python-dataverse`, `python-requests`, `r-dataverse`, `curl`).
+- **Core-Block Dataverse JSON Parser & IR Mapper** (`dartfx.dataverse.dv_json`): Parses Native API envelopes, `dataverse_json` exports, and bare `datasetVersion` dicts covering core `citation`, `geospatial`, and `socialscience` metadata blocks plus files/license/terms into `CodebookMetadata` and `FairMetadataIR` (excluding additional domain-specific blocks).
+- **Crosswalk Plugin** (`dartfx.dataverse.crosswalk` & `data/dataverse_crosswalk.yaml`): Registered via `dartfx.crosswalk.readers` and `dartfx.crosswalk.mappings` entry points as `dataverse@6.0`.
+- **DCAT & CDIF 2.0 Generators**: Added `DataverseDcatGenerator` (`dartfx.dataverse.dcat`) and `DataverseCdifGenerator` (`dartfx.dataverse.cdif`), including `build_from_search_results()` for Dataverse `/api/search` responses.
+- **Bundled Static Servers Registry**: Added `src/dartfx/dataverse/data/servers.yaml` and `get_known_servers()` to avoid live GitHub HTTP calls during API startup.
+- **Collection Helpers & Auth Cache Safety**: Added `DataverseServer.get_dataverse()` / `get_dataverse_contents()` and uncached `requests.Session` usage when an explicit per-request `api_key` is passed.
+
 ## [0.5.2] - 2026-11-03
 
 ### Added
 
 - Support for `DARTFX_DATAVERSE_REPOSITORY_ROOT` environment variable for specifying local repository storage root across harvester and CLI commands.
+- **Adaptive Two-Tier User-Agent Failover & WAF Recovery**:
+  - Implemented `smart_request` with adaptive failover between standard API client profile (`dartfx-dataverse/{version} (DataverseClient; ...)`) and desktop browser profile (`Mozilla/5.0 ... Chrome/...`).
+  - Added `is_waf_or_bot_challenge_response` to detect anti-scraper interstitials (Anubis Proof-of-Work, Cloudflare challenges, AWS WAF) and automatically retry using the complementary identity.
+  - Runtime per-host User-Agent preference caching (`_HOST_USER_AGENT_PREFERENCE`) to prevent repeat failover overhead on subsequent dataset harvesting queries.
+  - Added detection for Anubis anti-scraping gateway challenge pages in harvest error classification.
 
 ## [0.5.1] - 2026-10-26
 

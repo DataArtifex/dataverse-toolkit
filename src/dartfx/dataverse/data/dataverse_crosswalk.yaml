@@ -1,0 +1,139 @@
+spec: dataverse
+label: Dataverse Metadata JSON
+versions: ["6.0"]
+default_version: "6.0"
+profiles: {}
+mappings:
+  - ir_path: identification.id
+    target_path: "data.persistentUrl | data.protocol+authority+identifier | datasetVersion.datasetPersistentId"
+    match: exactMatch
+    requirement: required
+  - ir_path: identification.doi
+    target_path: "data.identifier (protocol='doi') | datasetVersion.datasetPersistentId"
+    match: exactMatch
+    requirement: recommended
+  - ir_path: identification.identifiers
+    target_path: "datasetVersion.metadataBlocks.citation.fields[typeName='otherId'].value[]"
+    match: exactMatch
+    requirement: optional
+  - ir_path: identification.version
+    target_path: "datasetVersion.versionNumber + '.' + datasetVersion.versionMinorNumber"
+    match: exactMatch
+    requirement: recommended
+  - ir_path: identification.landing_page
+    target_path: "data.persistentUrl | https://{host}/dataset.xhtml?persistentId={pid}"
+    match: exactMatch
+    requirement: required
+  - ir_path: descriptive.title
+    target_path: "datasetVersion.metadataBlocks.citation.fields[typeName='title'].value"
+    match: exactMatch
+    requirement: required
+  - ir_path: descriptive.alt_titles
+    target_path: "datasetVersion.metadataBlocks.citation.fields[typeName='subtitle'|'alternativeTitle'].value"
+    match: exactMatch
+    requirement: optional
+  - ir_path: descriptive.abstract
+    target_path: "datasetVersion.metadataBlocks.citation.fields[typeName='dsDescription'].value[].dsDescriptionValue.value"
+    match: exactMatch
+    requirement: recommended
+  - ir_path: descriptive.keywords
+    target_path: "datasetVersion.metadataBlocks.citation.fields[typeName='keyword'].value[].keywordValue.value"
+    match: exactMatch
+    requirement: optional
+  - ir_path: descriptive.themes
+    target_path: "datasetVersion.metadataBlocks.citation.fields[typeName='subject'].value[] | topicClassification[].topicClassValue"
+    match: exactMatch
+    requirement: optional
+  - ir_path: descriptive.languages
+    target_path: "datasetVersion.metadataBlocks.citation.fields[typeName='language'].value[]"
+    match: exactMatch
+    requirement: optional
+  - ir_path: agents.creators
+    target_path: "datasetVersion.metadataBlocks.citation.fields[typeName='author'].value[]"
+    match: exactMatch
+    requirement: recommended
+  - ir_path: agents.publishers
+    target_path: "datasetVersion.metadataBlocks.citation.fields[typeName='distributor'|'producer'].value[]"
+    match: exactMatch
+    requirement: recommended
+  - ir_path: agents.funders
+    target_path: "datasetVersion.metadataBlocks.citation.fields[typeName='grantNumber'].value[].grantNumberAgency.value"
+    match: exactMatch
+    requirement: optional
+  - ir_path: agents.contact_points
+    target_path: "datasetVersion.metadataBlocks.citation.fields[typeName='datasetContact'].value[]"
+    match: exactMatch
+    requirement: optional
+  - ir_path: agents.identifiers
+    target_path: "author[].authorIdentifier (authorIdentifierScheme: ORCID/ROR)"
+    match: closeMatch
+    requirement: optional
+  - ir_path: coverage.temporal
+    target_path: "citation.fields[typeName='timePeriodCovered'|'dateOfCollection'].value[]"
+    match: exactMatch
+    requirement: optional
+  - ir_path: coverage.spatial
+    target_path: "geospatial.fields[typeName='geographicCoverage'].value[]"
+    match: exactMatch
+    requirement: optional
+  - ir_path: coverage.bboxes
+    target_path: "geospatial.fields[typeName='geographicBoundingBox'].value[]"
+    match: exactMatch
+    requirement: optional
+  - ir_path: coverage.universe
+    target_path: "socialscience.fields[typeName='universe'].value[]"
+    match: exactMatch
+    requirement: optional
+  - ir_path: coverage.unit_of_analysis
+    target_path: "socialscience.fields[typeName='unitOfAnalysis'].value[]"
+    match: exactMatch
+    requirement: optional
+  - ir_path: access_and_rights.license
+    target_path: "datasetVersion.license.uri | datasetVersion.license.name"
+    match: exactMatch
+    requirement: optional
+  - ir_path: access_and_rights.access_rights
+    target_path: "datasetVersion.restrictions | datasetVersion.termsOfAccess"
+    match: closeMatch
+    requirement: optional
+  - ir_path: access_and_rights.access_conditions
+    target_path: "datasetVersion.termsOfUse | datasetVersion.termsOfAccess"
+    match: exactMatch
+    requirement: optional
+  - ir_path: distributions.files
+    target_path: "datasetVersion.files[].dataFile"
+    match: exactMatch
+    requirement: recommended
+  - ir_path: structure.variables
+    target_path: "DDI-Codebook XML export (exporter=ddi) dataDscr/var[]"
+    match: closeMatch
+    requirement: optional
+    loss_note: "Variables are enriched from Dataverse's DDI XML export when tabular files are ingested."
+  - ir_path: methodology.sampling
+    target_path: "socialscience.fields[typeName='samplingProcedure'].value[]"
+    match: exactMatch
+    requirement: optional
+  - ir_path: methodology.collection_mode
+    target_path: "socialscience.fields[typeName='collectionMode'].value[]"
+    match: exactMatch
+    requirement: optional
+  - ir_path: methodology.weighting
+    target_path: "socialscience.fields[typeName='weighting'].value[]"
+    match: exactMatch
+    requirement: optional
+  - ir_path: methodology.data_collector
+    target_path: "socialscience.fields[typeName='dataCollector'].value[]"
+    match: exactMatch
+    requirement: optional
+  - ir_path: provenance.date_created
+    target_path: "datasetVersion.createTime | citation.fields[typeName='productionDate'].value"
+    match: exactMatch
+    requirement: optional
+  - ir_path: provenance.date_modified
+    target_path: "datasetVersion.lastUpdateTime | datasetVersion.releaseTime"
+    match: exactMatch
+    requirement: optional
+  - ir_path: provenance.date_published
+    target_path: "data.publicationDate | datasetVersion.releaseTime | citation.fields[typeName='distributionDate'].value"
+    match: exactMatch
+    requirement: optional

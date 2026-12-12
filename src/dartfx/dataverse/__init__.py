@@ -3,6 +3,8 @@
 # SPDX-License-Identifier: MIT
 from dotenv import find_dotenv, load_dotenv
 
+from .cdif import DataverseCdifGenerator
+from .dataset import DataverseDataset, normalize_persistent_id
 from .dataverse import (
     COUNTRY_TO_ISO2,
     DATAVERSES_DIRECTORY_URLS,
@@ -12,7 +14,15 @@ from .dataverse import (
     ServerInstallation,
     fetch_dataverse_installations,
     get_iso2_code,
+    get_known_servers,
     matches_country,
+)
+from .dcat import DataverseDcatGenerator
+from .dv_json import (
+    dataverse_metadata_to_ir,
+    extract_dataverse_json_metadata,
+    is_dataverse_metadata_json,
+    unwrap_dataverse_payload,
 )
 from .harvester import (
     ServerHarvester,
@@ -34,12 +44,21 @@ __all__ = [
     "COUNTRY_TO_ISO2",
     "DATAVERSES_DIRECTORY_URLS",
     "DataverseApiError",
+    "DataverseCdifGenerator",
+    "DataverseDataset",
+    "DataverseDcatGenerator",
     "DataverseServer",
     "SearchParameters",
     "ServerInstallation",
+    "dataverse_metadata_to_ir",
+    "extract_dataverse_json_metadata",
     "fetch_dataverse_installations",
     "get_iso2_code",
+    "get_known_servers",
+    "is_dataverse_metadata_json",
     "matches_country",
+    "normalize_persistent_id",
+    "unwrap_dataverse_payload",
     "ServerHarvester",
     "fetch_active_datasets",
     "fetch_server_stats",

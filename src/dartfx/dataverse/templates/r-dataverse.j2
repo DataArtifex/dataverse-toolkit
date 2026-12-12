@@ -1,0 +1,7 @@
+library(dataverse)
+
+Sys.setenv("DATAVERSE_SERVER" = "{{ host }}")
+
+# Retrieve dataset metadata
+dataset <- get_dataset("{{ pid }}")
+print(dataset)

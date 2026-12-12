@@ -1,11 +1,15 @@
+from __future__ import annotations
+
 import inspect
 import json
 import logging
 import os
+from pathlib import Path
 from typing import Any, Literal
 
 import requests
 import requests_cache
+import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
 from .__about__ import __version__
@@ -264,6 +268,33 @@ DATAVERSES_DIRECTORY_URLS: list[str] = [
     "https://raw.githubusercontent.com/IQSS/dataverse-installations/refs/heads/main/data/data.json",
 ]
 
+_BUNDLED_SERVERS_PATH = Path(__file__).parent / "data" / "servers.yaml"
+_KNOWN_SERVERS_CACHE: dict[str, ServerInstallation] | None = None
+
+
+def get_known_servers() -> dict[str, ServerInstallation]:
+    """Load the bundled static snapshot of known public Dataverse installations."""
+    global _KNOWN_SERVERS_CACHE
+    if _KNOWN_SERVERS_CACHE is not None:
+        return dict(_KNOWN_SERVERS_CACHE)
+
+    servers: dict[str, ServerInstallation] = {}
+    if _BUNDLED_SERVERS_PATH.is_file():
+        try:
+            raw = yaml.safe_load(_BUNDLED_SERVERS_PATH.read_text(encoding="utf-8")) or {}
+            entries = raw.get("servers", {}) if isinstance(raw, dict) else {}
+            if isinstance(entries, dict):
+                for host, data in entries.items():
+                    if not isinstance(data, dict):
+                        continue
+                    clean_host = str(host).replace("https://", "").replace("http://", "").strip("/")
+                    servers[clean_host] = ServerInstallation(hostname=clean_host, **data)
+        except Exception as err:
+            logging.warning("Failed to load bundled Dataverse servers registry: %s", err)
+
+    _KNOWN_SERVERS_CACHE = servers
+    return dict(servers)
+
 
 class ServerInstallation(BaseModel):
     """Represents a dataverse installation.
@@ -502,7 +533,7 @@ class DataverseServer(BaseModel):
     api_key: str | None = None
     on_api_error: Literal["raise", "none"] = "raise"
     on_api_success_return: Literal["json", "text", "response"] = "json"
-    session: requests_cache.CachedSession = Field(
+    session: requests.Session | requests_cache.CachedSession = Field(
         default_factory=lambda: requests_cache.CachedSession(backend="memory", cache_name="dataverse")
     )
     user_agent: str = Field(default=f"dartfx-dataverse/{__version__}")
@@ -514,8 +545,9 @@ class DataverseServer(BaseModel):
         api_key: str | None = None,
         on_api_error: Literal["raise", "none"] = "raise",
         on_api_success_return: Literal["json", "text", "response"] = "json",
-        session: requests_cache.CachedSession | None = None,
+        session: requests.Session | requests_cache.CachedSession | None = None,
         lookup_installation: bool = True,
+        use_global_cache: bool = False,
         **kwargs: Any,
     ) -> None:
         if server is None:
@@ -523,6 +555,7 @@ class DataverseServer(BaseModel):
                 os.environ.get("DATAVERSE_SERVER") or os.environ.get("DATAVERSE_HOSTNAME") or "dataverse.harvard.edu"
             )
 
+        explicit_api_key = api_key is not None
         if api_key is None:
             api_key = os.environ.get("DARTFX_DATAVERSE_API_KEY") or os.environ.get("DATAVERSE_API_KEY")
 
@@ -532,12 +565,17 @@ class DataverseServer(BaseModel):
             clean_host = server.replace("https://", "").replace("http://", "").strip("/")
             server_inst = ServerInstallation(hostname=clean_host)
             if lookup_installation:
-                for inst in fetch_dataverse_installations(target_server=clean_host, fallback_unlisted=False):
-                    if inst.clean_hostname.lower() == clean_host.lower() or (
-                        inst.hostname and inst.hostname.lower() == clean_host.lower()
-                    ):
-                        server_inst = inst
-                        break
+                known = get_known_servers()
+                matched = next((v for k, v in known.items() if k.lower() == clean_host.lower()), None)
+                if matched is not None:
+                    server_inst = matched
+                else:
+                    for inst in fetch_dataverse_installations(target_server=clean_host, fallback_unlisted=False):
+                        if inst.clean_hostname.lower() == clean_host.lower() or (
+                            inst.hostname and inst.hostname.lower() == clean_host.lower()
+                        ):
+                            server_inst = inst
+                            break
         else:
             server_inst = server
 
@@ -547,9 +585,15 @@ class DataverseServer(BaseModel):
         if server_inst.hostname and server_inst.hostname.startswith("https://"):
             server_inst.hostname = server_inst.hostname[8:]
 
-        # Create session if not provided
+        # Create session if not provided.
+        # Never share a cached session when an explicit per-request api_key is supplied.
         if session is None:
-            session = requests_cache.CachedSession(backend="memory", cache_name="dataverse")
+            if explicit_api_key and api_key:
+                session = requests.Session()
+            elif use_global_cache:
+                session = requests_cache.CachedSession(backend="memory", cache_name="dataverse")
+            else:
+                session = requests_cache.CachedSession(backend="memory", cache_name="dataverse")
 
         ssl_verify_arg = kwargs.pop("ssl_verify", True)
         if ssl_verify_arg is True and server_inst.clean_hostname:
@@ -609,6 +653,28 @@ class DataverseServer(BaseModel):
                     raise ssl_err from None
             else:
                 raise
+
+        # Check if response triggered WAF or bot protection challenge (e.g. Anubis / Cloudflare)
+        from .harvester import DEFAULT_BROWSER_USER_AGENT, is_waf_or_bot_challenge_response
+
+        resp_text = response.text if response.status_code in (200, 202, 403, 429) else ""
+        if is_waf_or_bot_challenge_response(response.status_code, resp_text, response.headers):
+            current_ua = headers.get("User-Agent", "")
+            alt_ua = (
+                self.user_agent
+                if current_ua == DEFAULT_BROWSER_USER_AGENT or current_ua.startswith("Mozilla/")
+                else DEFAULT_BROWSER_USER_AGENT
+            )
+            alt_headers = dict(headers)
+            alt_headers["User-Agent"] = alt_ua
+            try:
+                alt_resp = self.session.request(method, url, headers=alt_headers, verify=self.ssl_verify, **kwargs)
+                alt_text = alt_resp.text if alt_resp.status_code in (200, 202, 403, 429) else ""
+                if not is_waf_or_bot_challenge_response(alt_resp.status_code, alt_text, alt_resp.headers):
+                    response = alt_resp
+                    self.user_agent = alt_ua
+            except Exception:
+                pass
         # handle response
         actual_return_type = return_type or self.on_api_success_return
         if response.status_code == success:
@@ -714,6 +780,18 @@ class DataverseServer(BaseModel):
         block’s database id, or its name (i.e. “citation”).
         """
         return self.get_request(f"metadatablocks/{identifier}")
+
+    #
+    # DATAVERSES (COLLECTIONS)
+    #
+
+    def get_dataverse(self, alias: str = ":root") -> Any:
+        """Get metadata for a Dataverse collection by alias (default ':root')."""
+        return self.get_request(f"dataverses/{alias}")
+
+    def get_dataverse_contents(self, alias: str = ":root") -> Any:
+        """List contents (sub-dataverses and datasets) of a Dataverse collection by alias."""
+        return self.get_request(f"dataverses/{alias}/contents")
 
     #
     # DATASETS

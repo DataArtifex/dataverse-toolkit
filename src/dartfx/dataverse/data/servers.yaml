@@ -1,0 +1,129 @@
+# Static snapshot of major public Dataverse installations.
+# Avoids live GitHub HTTP requests during API startup; refresh via CLI/fetch_dataverse_installations().
+servers:
+  dataverse.harvard.edu:
+    name: Harvard Dataverse
+    description: Generalist research data repository hosted by the Institute for Quantitative Social Science (IQSS) at Harvard University.
+    country: United States
+    country_code: US
+    continent: North America
+    doi_authority: "10.7910"
+    gdcc_member: true
+    core_trust_seals: ["CoreTrustSeal"]
+    about_url: https://dataverse.harvard.edu
+  borealisdata.ca:
+    name: Borealis, the Canadian Dataverse Repository
+    description: Bilingual, multi-disciplinary Canadian research data repository.
+    country: Canada
+    country_code: CA
+    continent: North America
+    doi_authority: "10.5683"
+    gdcc_member: true
+    about_url: https://borealisdata.ca
+  dataverse.nl:
+    name: DataverseNL
+    description: Shared Dutch research data repository hosted by DANS.
+    country: Netherlands
+    country_code: NL
+    continent: Europe
+    doi_authority: "10.34894"
+    gdcc_member: true
+    about_url: https://dataverse.nl
+  dataverse.no:
+    name: DataverseNO
+    description: National, generalist repository for open research data in Norway.
+    country: Norway
+    country_code: "NO"
+    continent: Europe
+    doi_authority: "10.18710"
+    gdcc_member: true
+    core_trust_seals: ["CoreTrustSeal"]
+    about_url: https://dataverse.no
+  dataverse.unc.edu:
+    name: UNC Dataverse
+    description: Research data repository hosted by the Odum Institute at the University of North Carolina at Chapel Hill.
+    country: United States
+    country_code: US
+    continent: North America
+    doi_authority: "10.15139"
+    gdcc_member: true
+    core_trust_seals: ["CoreTrustSeal"]
+    about_url: https://dataverse.unc.edu
+  data.qdr.syr.edu:
+    name: Qualitative Data Repository
+    description: Dedicated archive for storing and sharing digital data generated or collected through qualitative and multi-method research.
+    country: United States
+    country_code: US
+    continent: North America
+    doi_authority: "10.5064"
+    gdcc_member: true
+    core_trust_seals: ["CoreTrustSeal"]
+    about_url: https://data.qdr.syr.edu
+  dataverse.ird.fr:
+    name: DataSuds (IRD)
+    description: Research data repository of the French National Research Institute for Sustainable Development (IRD).
+    country: France
+    country_code: FR
+    continent: Europe
+    doi_authority: "10.23708"
+    about_url: https://dataverse.ird.fr
+  recherche.data.gouv.fr:
+    name: Recherche Data Gouv
+    description: French national federated research data repository.
+    country: France
+    country_code: FR
+    continent: Europe
+    doi_authority: "10.57745"
+    gdcc_member: true
+    about_url: https://recherche.data.gouv.fr
+  dataverse.uclouvain.be:
+    name: Dataverse UCLouvain
+    description: Institutional research data repository of Université catholique de Louvain.
+    country: Belgium
+    country_code: BE
+    continent: Europe
+    doi_authority: "10.14428"
+    about_url: https://dataverse.uclouvain.be
+  dataverse.lib.virginia.edu:
+    name: University of Virginia Dataverse
+    description: Institutional research data repository for the University of Virginia.
+    country: United States
+    country_code: US
+    continent: North America
+    doi_authority: "10.18130"
+    about_url: https://dataverse.lib.virginia.edu
+  heidata.uni-heidelberg.de:
+    name: heiDATA
+    description: Institutional research data repository of Heidelberg University.
+    country: Germany
+    country_code: DE
+    continent: Europe
+    doi_authority: "10.11588"
+    gdcc_member: true
+    about_url: https://heidata.uni-heidelberg.de
+  data.aussda.at:
+    name: AUSSDA Dataverse
+    description: Austrian Social Science Data Archive.
+    country: Austria
+    country_code: AT
+    continent: Europe
+    doi_authority: "10.11587"
+    gdcc_member: true
+    core_trust_seals: ["CoreTrustSeal"]
+    about_url: https://data.aussda.at
+  dataverse.csuc.cat:
+    name: CORA.RDR
+    description: Catalan Open Research Area Research Data Repository.
+    country: Spain
+    country_code: ES
+    continent: Europe
+    doi_authority: "10.34810"
+    gdcc_member: true
+    about_url: https://dataverse.csuc.cat
+  demo.dataverse.org:
+    name: Demo Dataverse
+    description: Public Dataverse demonstration installation maintained by IQSS.
+    country: United States
+    country_code: US
+    continent: North America
+    about_url: https://demo.dataverse.org

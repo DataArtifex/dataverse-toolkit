@@ -43,7 +43,10 @@ class DataverseCdifGenerator:
     ) -> None:
         self.server = server
         self.datasets: list[DataverseDataset] = []
-        self._converter = DdiCodebookCdifConverter()
+        self._converter = DdiCodebookCdifConverter(
+            api_service_type="Dataverse REST API",
+            api_endpoint_name="Dataverse Dataset JSON Endpoint",
+        )
         self.last_allocation_stats: dict[str, Any] = {}
         if datasets:
             self.add_datasets(datasets)

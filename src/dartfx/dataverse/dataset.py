@@ -300,6 +300,7 @@ class DataverseDataset(BaseModel):
         include_variables: bool = True,
         max_variables: int | None = None,
         source: Literal["xml", "json", "auto"] = "xml",
+        codebook_version: str = "2.6",
     ) -> str:
         """Return DDI-Codebook XML from upstream Dataverse (``xml``, default) or synthesized from JSON (``json``)."""
         self._ensure_exists()
@@ -319,8 +320,17 @@ class DataverseDataset(BaseModel):
                             if getattr(dd, "var", None):
                                 dd.var = dd.var[: max(0, int(max_variables))]
                     return str(cb_copy.to_xml_string(pretty=pretty))
-                if pretty and self.codebook is not None:
-                    return str(self.codebook.to_xml_string(pretty=True))
+                if pretty:
+                    try:
+                        from lxml import etree  # type: ignore[import-untyped]
+
+                        parser = etree.XMLParser(remove_blank_text=True)
+                        root = etree.fromstring(xml.encode("utf-8"), parser=parser)
+                        etree.indent(root, space="  ")
+                        return str(etree.tostring(root, encoding="unicode"))
+                    except Exception:
+                        if self.codebook is not None:
+                            return str(self.codebook.to_xml_string(pretty=True))
                 return xml
             if mode == "xml":
                 raise ValueError(f"Dataset '{self.persistent_id}' does not expose DDI-Codebook XML.")
@@ -331,7 +341,7 @@ class DataverseDataset(BaseModel):
         xml_str = str(
             DdiCodebookWriter().write(
                 ir,
-                version="2.5",
+                version=codebook_version,
                 include_variables=include_variables,
                 max_variables=max_variables,
             )

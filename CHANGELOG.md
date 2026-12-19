@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-19
+
+### Added
+
+- **Harmonized Server Health Probing (`DataverseServer.check_health`)**: Added `check_health(level="health", timeout=10.0) -> ServerHealthReport` and `is_healthy()` backed by `dartfx-utils` (`dartfx.utils.health` and `dartfx.utils.network`) with `requests-cache` bypass, `X-Dataverse-key` forwarding, AIA intermediate CA repair, WAF/bot/parked-domain diagnostics, and TLS/availability reporting. Added `dartfx-utils` dependency and `tests/test_health.py`.
+- **Configurable DDI-Codebook Version**: Added `codebook_version: str = "2.6"` parameter to `DataverseDataset.get_ddi_codebook()` with `lxml` pretty-printing fallback for upstream XML.
+
 ## [0.6.1] - 2026-12-16
 
 ### Fixed

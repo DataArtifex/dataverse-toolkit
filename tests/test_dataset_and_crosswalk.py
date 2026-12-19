@@ -295,6 +295,12 @@ def test_dataset_generators_and_exports() -> None:
     assert "<codeBook" in ddi_xml
     ddi_synth = ds.get_ddi_codebook(source="json")
     assert "<codeBook" in ddi_synth
+    assert 'version="2.6"' in ddi_synth
+    assert 'xmlns="ddi:codebook:2_6"' in ddi_synth
+
+    ddi_synth_25 = ds.get_ddi_codebook(source="json", codebook_version="2.5", pretty=True)
+    assert 'version="2.5"' in ddi_synth_25
+    assert 'xmlns="ddi:codebook:2_5"' in ddi_synth_25
 
     md = ds.get_markdown()
     assert "Household Survey Pilot" in md

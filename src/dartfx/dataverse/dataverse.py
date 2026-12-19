@@ -4,6 +4,7 @@ import inspect
 import json
 import logging
 import os
+import time
 from pathlib import Path
 from typing import Any, Literal
 
@@ -11,6 +12,23 @@ import requests
 import requests_cache
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
+
+from dartfx.utils.health import (
+    ProbeCheck,
+    ProbeLevel,
+    ServerHealthReport,
+    derive_status_from_checks,
+)
+from dartfx.utils.network import (
+    HealthErrorCategory,
+    TlsStatus,
+    bypass_requests_cache,
+    classify_availability,
+    classify_exception,
+    classify_ssl_error,
+    diagnose_http_response,
+    resolve_aia_intermediate_ca,
+)
 
 from .__about__ import __version__
 
@@ -839,3 +857,332 @@ class DataverseServer(BaseModel):
 
         """
         return self.get_request("search", description="Search", params=parameters.model_dump(exclude_none=True))
+
+    def check_health(self, level: ProbeLevel = "health", timeout: float = 10.0) -> ServerHealthReport:
+        """Probe this Dataverse server and return a harmonized :class:`ServerHealthReport`.
+
+        Uses ``bypass_requests_cache()`` so probes always hit the live upstream server.
+        """
+        clean_host = self.installation.clean_hostname or self.installation.hostname or ""
+        base_url = f"https://{self.installation.hostname}".rstrip("/")
+        req_headers: dict[str, str] = {"User-Agent": self.user_agent, "Accept": "application/json"}
+        if self.api_key:
+            req_headers["X-Dataverse-key"] = self.api_key
+
+        checks: dict[str, ProbeCheck] = {}
+        extended: dict[str, Any] = {
+            "build": None,
+            "server_name": None,
+            "export_formats": None,
+            "waf_detected": False,
+        }
+
+        reachable = False
+        tls_valid: bool | None = None
+        tls_status: TlsStatus = "unknown"
+        tls_error: str | None = None
+        requires_auth = False
+        blocking_provider: str | None = None
+        error_category: HealthErrorCategory | None = None
+        error: str | None = None
+        http_status: int | None = None
+        latency_ms: float | None = None
+        software_version: str | None = None
+        dataset_count: int | None = None
+        verify_opt: bool | str = self.ssl_verify
+
+        version_url = f"{base_url}/api/info/version"
+        search_url = f"{base_url}/api/search?q=*&type=dataset&per_page=1"
+        server_info_url = f"{base_url}/api/info/server"
+        export_formats_url = f"{base_url}/api/info/exportFormats"
+
+        with bypass_requests_cache():
+            t0 = time.perf_counter()
+            try:
+                try:
+                    v_resp = requests.get(version_url, headers=req_headers, timeout=timeout, verify=verify_opt)
+                    tls_valid = True
+                    tls_status = "valid"
+                except Exception as ssl_exc:
+                    _, msg, is_ssl = classify_exception(ssl_exc)
+                    if is_ssl and self.ssl_verify and classify_ssl_error(ssl_exc) == "incomplete_chain":
+                        bundle = resolve_aia_intermediate_ca(clean_host, timeout=min(5.0, timeout))
+                        if bundle is not None:
+                            verify_opt = str(bundle)
+                            v_resp = requests.get(version_url, headers=req_headers, timeout=timeout, verify=verify_opt)
+                            tls_valid = True
+                            tls_status = "repaired_aia"
+                            tls_error = msg
+                            extended["aia_repaired"] = True
+                            checks["tls"] = ProbeCheck(
+                                status="warn",
+                                endpoint=base_url,
+                                message="Incomplete TLS chain repaired via AIA intermediate CA",
+                            )
+                        else:
+                            raise
+                    else:
+                        raise
+
+                latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                http_status = v_resp.status_code
+                reachable = True
+                body = v_resp.text or ""
+                final_url = str(getattr(v_resp, "url", version_url))
+                v_headers = getattr(v_resp, "headers", None) or {}
+                diag = diagnose_http_response(clean_host, v_resp.status_code, v_headers, body, final_url=final_url)
+
+                if diag is not None:
+                    error_category = diag.error_category
+                    blocking_provider = diag.blocking_provider
+                    error = diag.message
+                    if diag.error_category in ("cloudflare_challenge", "waf_blocked"):
+                        extended["waf_detected"] = True
+                    if diag.error_category == "auth_required":
+                        requires_auth = True
+                    checks["version"] = ProbeCheck(
+                        status="warn" if diag.error_category == "auth_required" else "fail",
+                        endpoint=version_url,
+                        http_status=v_resp.status_code,
+                        latency_ms=latency_ms,
+                        message=error,
+                    )
+                elif v_resp.status_code == 200:
+                    try:
+                        v_data = v_resp.json()
+                    except Exception:
+                        error_category = "invalid_response"
+                        error = "Version endpoint did not return valid JSON"
+                        checks["version"] = ProbeCheck(
+                            status="fail",
+                            endpoint=version_url,
+                            http_status=200,
+                            latency_ms=latency_ms,
+                            message=error,
+                        )
+                    else:
+                        if isinstance(v_data, dict) and v_data.get("status") == "OK":
+                            payload = v_data.get("data") or {}
+                            if isinstance(payload, dict):
+                                software_version = payload.get("version")
+                                extended["build"] = payload.get("build")
+                            checks["version"] = ProbeCheck(
+                                status="pass",
+                                endpoint=version_url,
+                                http_status=200,
+                                latency_ms=latency_ms,
+                                observed_value=software_version,
+                            )
+                        else:
+                            error_category = "invalid_response"
+                            error = "Unexpected response from /api/info/version"
+                            checks["version"] = ProbeCheck(
+                                status="fail",
+                                endpoint=version_url,
+                                http_status=200,
+                                latency_ms=latency_ms,
+                                message=error,
+                            )
+                else:
+                    error_category = "http_error"
+                    error = f"HTTP {v_resp.status_code} from /api/info/version"
+                    checks["version"] = ProbeCheck(
+                        status="fail",
+                        endpoint=version_url,
+                        http_status=v_resp.status_code,
+                        latency_ms=latency_ms,
+                        message=error,
+                    )
+            except Exception as exc:
+                latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                cat, msg, is_ssl = classify_exception(exc)
+                error_category = cat
+                error = msg
+                if is_ssl:
+                    tls_valid = False
+                    tls_status = classify_ssl_error(exc)
+                    tls_error = msg
+                checks["version"] = ProbeCheck(
+                    status="fail",
+                    endpoint=version_url,
+                    latency_ms=latency_ms,
+                    message=msg,
+                )
+
+            if level in ("health", "status") and reachable and error_category in (None, "auth_required"):
+                t_s = time.perf_counter()
+                try:
+                    s_resp = requests.get(search_url, headers=req_headers, timeout=timeout, verify=verify_opt)
+                    s_lat = round((time.perf_counter() - t_s) * 1000.0, 2)
+                    s_body = s_resp.text or ""
+                    s_headers = getattr(s_resp, "headers", None) or {}
+                    s_diag = diagnose_http_response(
+                        clean_host,
+                        s_resp.status_code,
+                        s_headers,
+                        s_body,
+                        final_url=str(getattr(s_resp, "url", search_url)),
+                    )
+                    if s_diag is not None:
+                        if s_diag.error_category in ("cloudflare_challenge", "waf_blocked", "geo_ip_blocked"):
+                            if s_diag.error_category in ("cloudflare_challenge", "waf_blocked"):
+                                extended["waf_detected"] = True
+                            error_category = s_diag.error_category
+                            blocking_provider = s_diag.blocking_provider
+                            error = s_diag.message
+                            checks["search"] = ProbeCheck(
+                                status="fail",
+                                endpoint=search_url,
+                                http_status=s_resp.status_code,
+                                latency_ms=s_lat,
+                                message=error,
+                            )
+                        elif s_diag.error_category == "auth_required":
+                            requires_auth = True
+                            error_category = error_category or "auth_required"
+                            error = error or s_diag.message
+                            checks["search"] = ProbeCheck(
+                                status="warn",
+                                endpoint=search_url,
+                                http_status=s_resp.status_code,
+                                latency_ms=s_lat,
+                                message=f"HTTP {s_resp.status_code} requires API token",
+                            )
+                        else:
+                            checks["search"] = ProbeCheck(
+                                status="warn",
+                                endpoint=search_url,
+                                http_status=s_resp.status_code,
+                                latency_ms=s_lat,
+                                message=s_diag.message,
+                            )
+                    elif s_resp.status_code == 200:
+                        try:
+                            s_data = s_resp.json()
+                        except Exception:
+                            error_category = "invalid_response"
+                            error = "/api/search did not return valid JSON"
+                            checks["search"] = ProbeCheck(
+                                status="fail",
+                                endpoint=search_url,
+                                http_status=200,
+                                latency_ms=s_lat,
+                                message=error,
+                            )
+                        else:
+                            if isinstance(s_data, dict) and s_data.get("status") == "OK":
+                                total = (s_data.get("data") or {}).get("total_count")
+                                if isinstance(total, int):
+                                    dataset_count = total
+                                checks["search"] = ProbeCheck(
+                                    status="pass",
+                                    endpoint=search_url,
+                                    http_status=200,
+                                    latency_ms=s_lat,
+                                    observed_value=dataset_count,
+                                    observed_unit="datasets" if dataset_count is not None else None,
+                                )
+                            else:
+                                checks["search"] = ProbeCheck(
+                                    status="fail",
+                                    endpoint=search_url,
+                                    http_status=200,
+                                    latency_ms=s_lat,
+                                    message="Unexpected response from /api/search",
+                                )
+                except Exception as exc:
+                    s_lat = round((time.perf_counter() - t_s) * 1000.0, 2)
+                    checks["search"] = ProbeCheck(
+                        status="warn",
+                        endpoint=search_url,
+                        latency_ms=s_lat,
+                        message=str(exc),
+                    )
+
+            if level == "status" and reachable and error_category in (None, "auth_required"):
+                try:
+                    si_resp = requests.get(
+                        server_info_url, headers=req_headers, timeout=timeout, verify=self.ssl_verify
+                    )
+                    if si_resp.status_code == 200:
+                        si_data = si_resp.json()
+                        if isinstance(si_data, dict) and si_data.get("status") == "OK":
+                            extended["server_name"] = (si_data.get("data") or {}).get("message")
+                            checks["server_info"] = ProbeCheck(
+                                status="pass",
+                                endpoint=server_info_url,
+                                http_status=200,
+                                observed_value=extended["server_name"],
+                            )
+                except Exception as exc:
+                    checks["server_info"] = ProbeCheck(
+                        status="warn",
+                        endpoint=server_info_url,
+                        message=str(exc),
+                    )
+
+                try:
+                    ef_resp = requests.get(
+                        export_formats_url, headers=req_headers, timeout=timeout, verify=self.ssl_verify
+                    )
+                    if ef_resp.status_code == 200:
+                        ef_data = ef_resp.json()
+                        if isinstance(ef_data, dict) and ef_data.get("status") == "OK":
+                            raw_formats = ef_data.get("data")
+                            if isinstance(raw_formats, list):
+                                extended["export_formats"] = raw_formats
+                            elif isinstance(raw_formats, dict):
+                                extended["export_formats"] = list(raw_formats.keys())
+                            checks["export_formats"] = ProbeCheck(
+                                status="pass",
+                                endpoint=export_formats_url,
+                                http_status=200,
+                                observed_value=len(extended["export_formats"] or []),
+                                observed_unit="formats",
+                            )
+                except Exception:
+                    # /api/info/exportFormats was introduced in Dataverse 6.5; tolerate failures cleanly
+                    pass
+
+        status = derive_status_from_checks(
+            checks,
+            reachable=reachable,
+            requires_auth=requires_auth,
+            tls_valid=tls_valid,
+            tls_status=tls_status,
+        )
+        availability = classify_availability(
+            reachable=reachable,
+            status=status,
+            error_category=error_category,
+            requires_auth=requires_auth,
+        )
+        return ServerHealthReport(
+            server_id=clean_host,
+            host=clean_host,
+            url=base_url,
+            platform="dataverse",
+            status=status,
+            healthy=status in ("pass", "warn"),
+            availability=availability,
+            level=level,
+            source="live",
+            reachable=reachable,
+            http_status=http_status,
+            latency_ms=latency_ms,
+            tls_valid=tls_valid,
+            tls_status=tls_status,
+            tls_error=tls_error,
+            requires_auth=requires_auth,
+            blocking_provider=blocking_provider,
+            error_category=error_category,
+            error=error,
+            software_version=software_version,
+            dataset_count=dataset_count,
+            checks=checks,
+            extended=extended,
+        )
+
+    def is_healthy(self, timeout: float = 5.0) -> bool:
+        """Return ``True`` when the Dataverse version endpoint responds with a healthy status."""
+        return self.check_health(level="liveness", timeout=timeout).healthy

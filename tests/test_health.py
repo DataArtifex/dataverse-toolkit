@@ -19,14 +19,26 @@ def _mock_response(status_code: int = 200, json_data: dict | None = None, text: 
     return resp
 
 
+def _mock_session(side_effect: list | MagicMock | None = None, return_value: MagicMock | None = None) -> MagicMock:
+    session = MagicMock()
+    if side_effect is not None:
+        session.get.side_effect = side_effect
+    if return_value is not None:
+        session.get.return_value = return_value
+    session.__enter__.return_value = session
+    session.__exit__.return_value = False
+    return session
+
+
 def test_dataverse_check_health_status() -> None:
     server = DataverseServer("dv.example.org", api_key="secret-token")
     v_resp = _mock_response(200, {"status": "OK", "data": {"version": "6.5", "build": "abc123"}})
     s_resp = _mock_response(200, {"status": "OK", "data": {"total_count": 420}})
     si_resp = _mock_response(200, {"status": "OK", "data": {"message": "Example DV"}})
     ef_resp = _mock_response(200, {"status": "OK", "data": [{"name": "ddi"}]})
+    session = _mock_session(side_effect=[v_resp, s_resp, si_resp, ef_resp])
 
-    with patch("dartfx.dataverse.dataverse.requests.get", side_effect=[v_resp, s_resp, si_resp, ef_resp]) as mock_get:
+    with patch("dartfx.dataverse.dataverse.create_uncached_session", return_value=session):
         report = server.check_health(level="status")
 
     assert report.platform == "dataverse"
@@ -36,14 +48,14 @@ def test_dataverse_check_health_status() -> None:
     assert report.dataset_count == 420
     assert report.extended["build"] == "abc123"
     assert report.extended["server_name"] == "Example DV"
-    assert mock_get.call_args_list[0].kwargs["headers"]["X-Dataverse-key"] == "secret-token"
+    assert session.get.call_args_list[0].kwargs["headers"]["X-Dataverse-key"] == "secret-token"
 
 
 def test_dataverse_check_health_waf_blocked() -> None:
     server = DataverseServer("waf.example.org")
     waf_resp = _mock_response(403, text="<html>Cloudflare security check - not a bot</html>")
 
-    with patch("dartfx.dataverse.dataverse.requests.get", return_value=waf_resp):
+    with patch("dartfx.dataverse.dataverse.create_uncached_session", return_value=_mock_session(return_value=waf_resp)):
         report = server.check_health(level="health")
 
     assert report.status == "fail"
@@ -59,10 +71,26 @@ def test_dataverse_check_health_search_requires_auth() -> None:
     v_resp = _mock_response(200, {"status": "OK", "data": {"version": "6.2"}})
     s_resp = _mock_response(401, text="Unauthorized")
 
-    with patch("dartfx.dataverse.dataverse.requests.get", side_effect=[v_resp, s_resp]):
+    with patch(
+        "dartfx.dataverse.dataverse.create_uncached_session", return_value=_mock_session(side_effect=[v_resp, s_resp])
+    ):
         report = server.check_health(level="health")
 
     assert report.status == "warn"
     assert report.healthy is True
     assert report.requires_auth is True
     assert report.software_version == "6.2"
+
+
+def test_dataverse_server_accepts_original_session_under_requests_cache() -> None:
+    import requests_cache
+
+    requests_cache.install_cache(backend="memory")
+    try:
+        s1 = DataverseServer("dv.example.org", api_key="test-key", lookup_installation=False)
+        assert isinstance(s1.session, requests_cache.OriginalSession)
+        with requests_cache.disabled():
+            s2 = DataverseServer("dv.example.org", api_key="test-key", lookup_installation=False)
+            assert isinstance(s2.session, requests_cache.OriginalSession)
+    finally:
+        requests_cache.uninstall_cache()

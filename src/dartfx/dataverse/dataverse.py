@@ -22,10 +22,10 @@ from dartfx.utils.health import (
 from dartfx.utils.network import (
     HealthErrorCategory,
     TlsStatus,
-    bypass_requests_cache,
     classify_availability,
     classify_exception,
     classify_ssl_error,
+    create_uncached_session,
     diagnose_http_response,
     resolve_aia_intermediate_ca,
 )
@@ -551,7 +551,7 @@ class DataverseServer(BaseModel):
     api_key: str | None = None
     on_api_error: Literal["raise", "none"] = "raise"
     on_api_success_return: Literal["json", "text", "response"] = "json"
-    session: requests.Session | requests_cache.CachedSession = Field(
+    session: requests_cache.OriginalSession | requests.Session | requests_cache.CachedSession = Field(
         default_factory=lambda: requests_cache.CachedSession(backend="memory", cache_name="dataverse")
     )
     user_agent: str = Field(default=f"dartfx-dataverse/{__version__}")
@@ -563,7 +563,7 @@ class DataverseServer(BaseModel):
         api_key: str | None = None,
         on_api_error: Literal["raise", "none"] = "raise",
         on_api_success_return: Literal["json", "text", "response"] = "json",
-        session: requests.Session | requests_cache.CachedSession | None = None,
+        session: requests_cache.OriginalSession | requests.Session | requests_cache.CachedSession | None = None,
         lookup_installation: bool = True,
         use_global_cache: bool = False,
         **kwargs: Any,
@@ -896,11 +896,11 @@ class DataverseServer(BaseModel):
         server_info_url = f"{base_url}/api/info/server"
         export_formats_url = f"{base_url}/api/info/exportFormats"
 
-        with bypass_requests_cache():
+        with create_uncached_session() as http:
             t0 = time.perf_counter()
             try:
                 try:
-                    v_resp = requests.get(version_url, headers=req_headers, timeout=timeout, verify=verify_opt)
+                    v_resp = http.get(version_url, headers=req_headers, timeout=timeout, verify=verify_opt)
                     tls_valid = True
                     tls_status = "valid"
                 except Exception as ssl_exc:
@@ -909,7 +909,7 @@ class DataverseServer(BaseModel):
                         bundle = resolve_aia_intermediate_ca(clean_host, timeout=min(5.0, timeout))
                         if bundle is not None:
                             verify_opt = str(bundle)
-                            v_resp = requests.get(version_url, headers=req_headers, timeout=timeout, verify=verify_opt)
+                            v_resp = http.get(version_url, headers=req_headers, timeout=timeout, verify=verify_opt)
                             tls_valid = True
                             tls_status = "repaired_aia"
                             tls_error = msg
@@ -1012,7 +1012,7 @@ class DataverseServer(BaseModel):
             if level in ("health", "status") and reachable and error_category in (None, "auth_required"):
                 t_s = time.perf_counter()
                 try:
-                    s_resp = requests.get(search_url, headers=req_headers, timeout=timeout, verify=verify_opt)
+                    s_resp = http.get(search_url, headers=req_headers, timeout=timeout, verify=verify_opt)
                     s_lat = round((time.perf_counter() - t_s) * 1000.0, 2)
                     s_body = s_resp.text or ""
                     s_headers = getattr(s_resp, "headers", None) or {}
@@ -1101,9 +1101,7 @@ class DataverseServer(BaseModel):
 
             if level == "status" and reachable and error_category in (None, "auth_required"):
                 try:
-                    si_resp = requests.get(
-                        server_info_url, headers=req_headers, timeout=timeout, verify=self.ssl_verify
-                    )
+                    si_resp = http.get(server_info_url, headers=req_headers, timeout=timeout, verify=self.ssl_verify)
                     if si_resp.status_code == 200:
                         si_data = si_resp.json()
                         if isinstance(si_data, dict) and si_data.get("status") == "OK":
@@ -1122,9 +1120,7 @@ class DataverseServer(BaseModel):
                     )
 
                 try:
-                    ef_resp = requests.get(
-                        export_formats_url, headers=req_headers, timeout=timeout, verify=self.ssl_verify
-                    )
+                    ef_resp = http.get(export_formats_url, headers=req_headers, timeout=timeout, verify=self.ssl_verify)
                     if ef_resp.status_code == 200:
                         ef_data = ef_resp.json()
                         if isinstance(ef_data, dict) and ef_data.get("status") == "OK":

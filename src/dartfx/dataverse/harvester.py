@@ -18,7 +18,6 @@ import sys
 import time
 import urllib.parse
 import warnings
-import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -40,6 +39,8 @@ from rich.progress import (
 )
 from rich.table import Table
 from rich.text import Text
+
+from dartfx.utils import xml as ET
 
 try:
     from pyDataverse.Croissant import Croissant  # type: ignore

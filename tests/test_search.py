@@ -1,35 +1,78 @@
+from typing import Any
+from unittest.mock import MagicMock
+
+import pytest
+
 from dartfx.dataverse.dataverse import DataverseServer, SearchParameters
 
 
-def test_harvard_demo_all(test_server: DataverseServer) -> None:
+def _mock_search_request(monkeypatch: pytest.MonkeyPatch, server: DataverseServer) -> MagicMock:
+    counts = {"dataverse": 12, "dataset": 30, "file": 70}
+
+    def _fake_request(_method: str, _url: str, **kwargs: Any) -> MagicMock:
+        params = kwargs.get("params") or {}
+        type_param = params.get("type")
+        if isinstance(type_param, list):
+            total = sum(counts.get(t, 0) for t in type_param)
+        elif isinstance(type_param, str):
+            total = counts.get(type_param, 0)
+        else:
+            total = sum(counts.values())
+
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.text = ""
+        resp.headers = {"Content-Type": "application/json"}
+        resp.json.return_value = {
+            "status": "OK",
+            "data": {"total_count": total, "items": [{"type": type_param or "dataset"}]},
+        }
+        return resp
+
+    mock_request = MagicMock(side_effect=_fake_request)
+    monkeypatch.setattr(server.session, "request", mock_request)
+    return mock_request
+
+
+def test_harvard_demo_all(test_server: DataverseServer, monkeypatch: pytest.MonkeyPatch) -> None:
+    mock_request = _mock_search_request(monkeypatch, test_server)
     params = SearchParameters()
     data = test_server.search(params)
-    print(data)
-    assert data
+    mock_request.assert_called_once()
+    assert data["status"] == "OK"
+    assert data["data"]["total_count"] == 112
 
 
-def test_search_all_dataverses(test_server: DataverseServer) -> None:
+def test_search_all_dataverses(test_server: DataverseServer, monkeypatch: pytest.MonkeyPatch) -> None:
+    mock_request = _mock_search_request(monkeypatch, test_server)
     params = SearchParameters(type=["dataverse"], per_page=1)
     data = test_server.search(params)
-    print(data)
-    assert data
+    mock_request.assert_called_once()
+    assert mock_request.call_args.kwargs["params"]["type"] == ["dataverse"]
+    assert mock_request.call_args.kwargs["params"]["per_page"] == 1
+    assert data["data"]["total_count"] == 12
 
 
-def test_search_all_datasets(test_server: DataverseServer) -> None:
+def test_search_all_datasets(test_server: DataverseServer, monkeypatch: pytest.MonkeyPatch) -> None:
+    mock_request = _mock_search_request(monkeypatch, test_server)
     params = SearchParameters(type=["dataset"], per_page=1)
     data = test_server.search(params)
-    print(data)
-    assert data
+    mock_request.assert_called_once()
+    assert mock_request.call_args.kwargs["params"]["type"] == ["dataset"]
+    assert data["data"]["total_count"] == 30
 
 
-def test_search_all_files(test_server: DataverseServer) -> None:
+def test_search_all_files(test_server: DataverseServer, monkeypatch: pytest.MonkeyPatch) -> None:
+    mock_request = _mock_search_request(monkeypatch, test_server)
     params = SearchParameters(type=["file"], per_page=1)
     data = test_server.search(params)
-    print(data)
-    assert data
+    mock_request.assert_called_once()
+    assert mock_request.call_args.kwargs["params"]["type"] == ["file"]
+    assert data["data"]["total_count"] == 70
 
 
-def test_search_all_files_and_datasets(test_server: DataverseServer) -> None:
+def test_search_all_files_and_datasets(test_server: DataverseServer, monkeypatch: pytest.MonkeyPatch) -> None:
+    _mock_search_request(monkeypatch, test_server)
     params = SearchParameters(type="dataset", per_page=1)
     data = test_server.search(params)
     total_datasets = data["data"]["total_count"]
@@ -39,12 +82,11 @@ def test_search_all_files_and_datasets(test_server: DataverseServer) -> None:
     params.type = ["dataset", "file"]
     data = test_server.search(params)
     total_both = data["data"]["total_count"]
-    print(f"Datasets: {total_datasets}, Files: {total_files}, Both: {total_both}")
     assert total_datasets + total_files == total_both
-    assert data
+    assert data["status"] == "OK"
 
 
-def test_cli_search_command(monkeypatch):
+def test_cli_search_command(monkeypatch: pytest.MonkeyPatch) -> None:
     import json
 
     from typer.testing import CliRunner
@@ -68,7 +110,7 @@ def test_cli_search_command(monkeypatch):
     }
 
     class MockServer:
-        def search(self, _params):
+        def search(self, _params: Any) -> dict[str, Any]:
             return mock_results
 
     monkeypatch.setattr("dartfx.dataverse.cli.get_server", lambda *_args, **_kwargs: MockServer())

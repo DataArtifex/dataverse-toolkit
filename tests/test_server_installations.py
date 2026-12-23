@@ -8,13 +8,28 @@ def test_fetch_dataverse_installations() -> None:
     assert len(installations) > 0
 
 
-def test_harvard_demo_info(test_server: DataverseServer) -> None:
+def test_harvard_demo_info(test_server: DataverseServer, monkeypatch) -> None:
+    from unittest.mock import MagicMock
+
+    def _fake_request(_method: str, url: str, **_kwargs):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.text = ""
+        resp.headers = {"Content-Type": "application/json"}
+        if url.endswith("/api/info/server"):
+            resp.json.return_value = {"status": "OK", "data": {"message": "Demo Dataverse"}}
+        else:
+            resp.json.return_value = {"status": "OK", "data": {"version": "6.5"}}
+        return resp
+
+    mock_request = MagicMock(side_effect=_fake_request)
+    monkeypatch.setattr(test_server.session, "request", mock_request)
+
     server_info = test_server.get_info_server()
-    print(server_info)
-    assert server_info
+    assert server_info["status"] == "OK"
     version_info = test_server.get_info_version()
-    print(version_info)
-    assert version_info
+    assert version_info["status"] == "OK"
+    assert mock_request.call_count == 2
 
 
 def test_lookup_installation() -> None:

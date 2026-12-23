@@ -1,0 +1,43 @@
+name: Live Integration Tests
+
+on:
+  schedule:
+    # Weekly on Mondays at 06:00 UTC
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  live:
+    name: Live Dataverse API Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          cache-dependency-glob: |
+            **/uv.lock
+            **/pyproject.toml
+
+      - name: Select Python for uv
+        shell: bash
+        run: echo "UV_PYTHON=3.12" >> "$GITHUB_ENV"
+
+      - name: Install Python
+        run: uv python install 3.12
+
+      - name: Install dependencies (dev)
+        run: uv sync --group dev
+
+      - name: Run live integration tests
+        run: uv run pytest -m live -rs tests/test_live_integration.py
